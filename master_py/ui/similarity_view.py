@@ -1,0 +1,230 @@
+"""View 2 — Similarity Review UI (wired to Milestone 1.6 thumbs & level2)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from PySide6.QtCore import Qt, QThreadPool
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import (
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QPushButton,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import BodyLabel, PrimaryPushButton, StrongBodyLabel
+
+from master_py.db.connection import get_connection
+from master_py.db.repository import update_similarity_pair
+from master_py.similarity import generate_local_thumbnails, run_level2_similarity
+from master_py.ui.queries import fetch_pending_similarity_pairs, human_bytes
+from master_py.ui.workers import FunctionWorker
+
+
+def _inspect_side_details(instances: list[dict[str, Any]], size: int, sha: str | None) -> str:
+    if not instances:
+        return f"Size: {human_bytes(size)}\nSHA-256: {sha or '-'}"
+    paths = []
+    extra = ""
+    for inst in instances:
+        rel = f"{inst['parent_dir']}/{inst['filename']}" if inst["parent_dir"] else inst["filename"]
+        paths.append(f"• {inst['display_name']}: {rel}")
+        if not extra and inst.get("connector_type") == "LOCAL_FS":
+            fp = (
+                Path(inst["root_path"]) / Path(*inst["parent_dir"].split("/")) / inst["filename"]
+                if inst["parent_dir"]
+                else Path(inst["root_path"]) / inst["filename"]
+            )
+            ext = (inst.get("ext") or fp.suffix).lower()
+            if fp.is_file():
+                try:
+                    if ext == ".pdf":
+                        import fitz
+                        with fitz.open(fp) as doc:
+                            extra = f"Format: PDF • {doc.page_count} page(s)"
+                    else:
+                        from PIL import Image
+                        with Image.open(fp) as im:
+                            extra = f"Format: {im.format} • {im.width}×{im.height}"
+                except Exception:
+                    pass
+    lines = []
+    if extra:
+        lines.append(extra)
+    lines.append(f"Size: {human_bytes(size)} ({size} B)")
+    lines.append(f"SHA-256: {sha or '-'}")
+    lines.append("Paths:")
+    lines.extend(paths)
+    return "\n".join(lines)
+
+
+class SimilarityView(QWidget):
+    """View 2 — Level 2/3 Similarity Review with side-by-side preview pane."""
+
+    def __init__(self, db_path: Path | str | None, get_conn, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("similarityView")
+        self._db_path = db_path
+        self._get_conn = get_conn
+        self._pairs: list[dict[str, Any]] = []
+        self._current_pair: dict[str, Any] | None = None
+        self._pool = QThreadPool.globalInstance()
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        top = QHBoxLayout()
+        top.addWidget(StrongBodyLabel("Pending Similarity Pairs", self))
+        top.addStretch(1)
+        self._scan_status = BodyLabel("", self)
+        top.addWidget(self._scan_status)
+        self._scan_btn = PrimaryPushButton("Run Similarity Scan", self)
+        self._scan_btn.clicked.connect(self._run_scan)
+        top.addWidget(self._scan_btn)
+        refresh_btn = QPushButton("Refresh", self)
+        refresh_btn.clicked.connect(self.refresh)
+        top.addWidget(refresh_btn)
+        layout.addLayout(top)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        layout.addWidget(splitter, 1)
+
+        self._list = QListWidget(splitter)
+        self._list.setMinimumWidth(260)
+        self._list.currentRowChanged.connect(self._on_pair_selected)
+
+        right = QWidget(splitter)
+        rlayout = QVBoxLayout(right)
+        preview_split = QSplitter(Qt.Orientation.Horizontal, right)
+        rlayout.addWidget(preview_split, 1)
+
+        self._img_a, self._meta_a = self._build_side(preview_split, "Side A")
+        self._img_b, self._meta_b = self._build_side(preview_split, "Side B")
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        same_btn = PrimaryPushButton("Same Content", right)
+        same_btn.clicked.connect(lambda: self._apply_verdict("SAME_CONTENT"))
+        diff_btn = QPushButton("Different Files", right)
+        diff_btn.clicked.connect(lambda: self._apply_verdict("DIFFERENT"))
+        skip_btn = QPushButton("Skip", right)
+        skip_btn.clicked.connect(self._skip_pair)
+        btn_row.addWidget(same_btn)
+        btn_row.addWidget(diff_btn)
+        btn_row.addWidget(skip_btn)
+        rlayout.addLayout(btn_row)
+
+        splitter.setSizes([300, 760])
+
+    def _build_side(self, parent: QWidget, heading: str) -> tuple[QLabel, BodyLabel]:
+        box = QWidget(parent)
+        v = QVBoxLayout(box)
+        v.addWidget(StrongBodyLabel(heading, box))
+        img = QLabel("No preview", box)
+        img.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        img.setMinimumHeight(280)
+        img.setStyleSheet(
+            "border: 1px solid rgba(128,128,128,0.35); border-radius: 6px; "
+            "background: rgba(128,128,128,0.08);"
+        )
+        v.addWidget(img, 1)
+        meta = BodyLabel("", box)
+        meta.setWordWrap(True)
+        meta.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        v.addWidget(meta)
+        return img, meta
+
+    def refresh(self) -> None:
+        self._pairs = fetch_pending_similarity_pairs(self._get_conn(), verdict="PENDING")
+        self._list.clear()
+        for p in self._pairs:
+            fa = p["instances_a"][0]["filename"] if p["instances_a"] else f"Blob {p['blob_id_a']}"
+            fb = p["instances_b"][0]["filename"] if p["instances_b"] else f"Blob {p['blob_id_b']}"
+            item = QListWidgetItem(f"[{p['match_method']}] {p['score']:.2f}  —  {fa}  ↔  {fb}")
+            self._list.addItem(item)
+        if self._pairs:
+            self._list.setCurrentRow(0)
+        else:
+            self._current_pair = None
+            self._img_a.setPixmap(QPixmap())
+            self._img_a.setText("No pending pairs")
+            self._img_b.setPixmap(QPixmap())
+            self._img_b.setText("No pending pairs")
+            self._meta_a.setText("")
+            self._meta_b.setText("")
+
+    def _set_preview(self, label: QLabel, thumb_path: str | None) -> None:
+        if thumb_path and Path(thumb_path).is_file():
+            pix = QPixmap(thumb_path)
+            if not pix.isNull():
+                label.setPixmap(
+                    pix.scaled(
+                        360,
+                        360,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+                return
+        label.setPixmap(QPixmap())
+        label.setText("No preview")
+
+    def _on_pair_selected(self, row: int) -> None:
+        if not (0 <= row < len(self._pairs)):
+            self._current_pair = None
+            return
+        p = self._pairs[row]
+        self._current_pair = p
+        self._set_preview(self._img_a, p.get("thumb_a"))
+        self._set_preview(self._img_b, p.get("thumb_b"))
+        self._meta_a.setText(_inspect_side_details(p["instances_a"], p["size_a"], p.get("sha_a")))
+        self._meta_b.setText(_inspect_side_details(p["instances_b"], p["size_b"], p.get("sha_b")))
+
+    def _apply_verdict(self, verdict: str) -> None:
+        if not self._current_pair:
+            return
+        update_similarity_pair(self._get_conn(), self._current_pair["pair_id"], verdict=verdict)
+        self.refresh()
+
+    def _skip_pair(self) -> None:
+        cur = self._list.currentRow()
+        if cur >= 0 and cur + 1 < self._list.count():
+            self._list.setCurrentRow(cur + 1)
+
+    def _run_scan(self) -> None:
+        self._scan_btn.setEnabled(False)
+        self._scan_status.setText("Running thumbnails + Level 2 similarity...")
+        db_path = self._db_path
+
+        def _task() -> dict[str, Any]:
+            wconn = get_connection(db_path)
+            try:
+                t_stats = generate_local_thumbnails(wconn)
+                l_stats = run_level2_similarity(wconn)
+                return {"thumbs": t_stats, "level2": l_stats}
+            finally:
+                wconn.close()
+
+        worker = FunctionWorker(_task)
+        worker.signals.finished.connect(self._on_scan_done)
+        worker.signals.error.connect(self._on_scan_error)
+        self._pool.start(worker)
+
+    def _on_scan_done(self, stats: dict[str, Any]) -> None:
+        self._scan_btn.setEnabled(True)
+        t = stats["thumbs"]
+        l = stats["level2"]
+        self._scan_status.setText(
+            f"Thumbs: {t['generated']} • Text pairs: {l['text_pairs_created']} • Visual pairs: {l['visual_pairs_created']}"
+        )
+        self.refresh()
+
+    def _on_scan_error(self, err: str) -> None:
+        self._scan_btn.setEnabled(True)
+        self._scan_status.setText(f"Error: {err.splitlines()[0]}")
