@@ -1022,13 +1022,16 @@ class ExplorerView(QWidget):
             c_rel = f"{c['parent_dir']}/{c['filename']}" if c["parent_dir"] else c["filename"]
             card = QWidget(self.ui.copiesContainer)
             card.setMinimumWidth(0)
+            card.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
+            )
             cl = QVBoxLayout(card)
             cl.setContentsMargins(4, 4, 4, 4)
-            cl.setSpacing(2)
+            cl.setSpacing(3)
             lbl = QLabel(_soft_wrap(f"• {c['node_name']}: {c_rel}"), card)
             lbl.setWordWrap(True)
             lbl.setSizePolicy(
-                QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+                QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum
             )
             lbl.setMinimumWidth(0)
             cl.addWidget(lbl)

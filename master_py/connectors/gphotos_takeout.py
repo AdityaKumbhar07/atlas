@@ -59,7 +59,9 @@ SENTINEL_U16 = 0xFFFF
 UTF8_FLAG_BIT = 0x0800
 MAX_RETRIES = 5
 
-TAKEOUT_PART_RE = re.compile(r"^(takeout-\d{8}T\d{6}Z)-(\d+)\.zip$", re.IGNORECASE)
+TAKEOUT_PART_RE = re.compile(
+    r"^(takeout-\d{8}T\d{6}Z(?:-\d+)?)-(\d{3,})(?:\s*\(\d+\))?\.zip$", re.IGNORECASE
+)
 PHOTOS_YEAR_RE = re.compile(r"(?:^|/)Photos from (\d{4})(?:/|$)", re.IGNORECASE)
 DUP_SUFFIX_RE = re.compile(r"^(.*?)(\(\d+\))(\.[^./]+)$")
 SIDECAR_DUP_RE = re.compile(r"^(.*?)(\(\d+\))\.json$", re.IGNORECASE)

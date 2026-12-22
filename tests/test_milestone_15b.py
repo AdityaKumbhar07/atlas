@@ -200,6 +200,7 @@ def test_takeout_missing_zip_part_aborts_and_ownership_check(tmp_path: Path) -> 
         group_takeout_export_sets(
             [{"id": "b", "name": "takeout-20261201T120000Z-002.zip"}]
         )
+    # Duplicate part number still aborts
     with pytest.raises(ValueError, match="Duplicate part"):
         group_takeout_export_sets(
             [
@@ -207,6 +208,16 @@ def test_takeout_missing_zip_part_aborts_and_ownership_check(tmp_path: Path) -> 
                 {"id": "a2", "name": "takeout-20261201T120000Z-001.zip"},
             ]
         )
+
+    # Multi-batch Google Takeout naming (-1-001.zip, -1-002.zip) groups into one Export Set
+    sets = group_takeout_export_sets(
+        [
+            {"id": "p2", "name": "takeout-20261222T020000Z-1-002.zip"},
+            {"id": "p1", "name": "takeout-20261222T020000Z-1-001.zip"},
+        ]
+    )
+    assert list(sets.keys()) == ["takeout-20261222t020000z-1"]
+    assert [m["id"] for m in sets["takeout-20261222t020000z-1"]] == ["p1", "p2"]
 
     # Ownership mismatch aborts before reading Central Directory
     zbytes = _build_zip_bytes({"Takeout/Photos from 2024/a.jpg": b"abc"})

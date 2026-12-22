@@ -626,19 +626,30 @@ def compute_facet_counts(
     all_nodes = conn.execute(
         "SELECT node_id, display_name FROM nodes ORDER BY display_name, node_id"
     ).fetchall()
-    # Only show active volumes referenced by at least one scan_root or instance
+    # Only show Volumes as separate filter checkboxes when a volume is shared
+    # across multiple nodes (dual-boot) OR its node has >1 distinct non-takeout volume.
     all_vols = conn.execute(
         """
         SELECT v.volume_id, v.volume_fingerprint, v.last_mount_point,
                n.display_name AS owner_name,
-               (SELECT COUNT(DISTINCT sr.node_id) FROM scan_roots sr WHERE sr.volume_id = v.volume_id) AS node_cnt
+               n.node_class AS owner_class,
+               (SELECT COUNT(DISTINCT sr.node_id) FROM scan_roots sr WHERE sr.volume_id = v.volume_id) AS node_cnt,
+               (SELECT COUNT(DISTINCT sr2.volume_id) FROM scan_roots sr2
+                WHERE sr2.node_id = v.last_host_node_id AND sr2.volume_id IS NOT NULL) AS owner_vol_cnt
         FROM storage_volumes v
         LEFT JOIN nodes n ON n.node_id = v.last_host_node_id
-        WHERE EXISTS (SELECT 1 FROM scan_roots sr WHERE sr.volume_id = v.volume_id)
-           OR EXISTS (SELECT 1 FROM instances i WHERE i.volume_id = v.volume_id)
+        WHERE (
+            EXISTS (SELECT 1 FROM scan_roots sr WHERE sr.volume_id = v.volume_id)
+            OR EXISTS (SELECT 1 FROM instances i WHERE i.volume_id = v.volume_id)
+        )
+        AND COALESCE(n.node_class, 'CONTROLLABLE') != 'SNAPSHOT_ONLY'
         ORDER BY v.last_mount_point, v.volume_id
         """
     ).fetchall()
+    visible_vols = [
+        v for v in all_vols
+        if int(v["node_cnt"] or 0) > 1 or int(v["owner_vol_cnt"] or 0) > 1
+    ]
 
     return {
         "nodes": [
@@ -658,7 +669,7 @@ def compute_facet_counts(
                 "node_cnt": int(v["node_cnt"] or 0),
                 "count": vol_counts.get(v["volume_id"], 0),
             }
-            for v in all_vols
+            for v in visible_vols
         ],
         "families": families,
         "copy_statuses": copy_counts,

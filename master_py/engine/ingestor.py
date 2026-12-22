@@ -713,6 +713,18 @@ def ingest_snapshot(
             if r_id in eligible_roots:
                 entries_by_root[r_id].append(entry)
 
+        # For SNAPSHOT_ONLY nodes, collapse Takeout album double-exports across ALL
+        # eligible roots (e.g. split ZIP part 1 has Album copy, part 2 has Year copy).
+        if is_snapshot_only and len(eligible_roots) > 1:
+            combined_entries: list[dict[str, Any]] = []
+            for r_id in eligible_roots:
+                combined_entries.extend(entries_by_root.get(r_id, []))
+            collapsed_all, collapsed_n = _collapse_takeout_duplicates(combined_entries)
+            result.entries_collapsed += collapsed_n
+            entries_by_root = defaultdict(list)
+            for ent in collapsed_all:
+                entries_by_root[_norm_str(ent.get("root_id"))].append(ent)
+
         # Stage 2 & Stage 3: Per-root atomic diff scoped to (volume_id, scope_rel_dir)
         now_utc = _utc_now()
         for root_idx, (root_id, (db_root, chk, effective_fp)) in enumerate(
@@ -720,8 +732,11 @@ def ingest_snapshot(
         ):
             raw_entries = entries_by_root.get(root_id, [])
             if is_snapshot_only:
-                root_entries, collapsed = _collapse_takeout_duplicates(raw_entries)
-                result.entries_collapsed += collapsed
+                if len(eligible_roots) > 1:
+                    root_entries = raw_entries
+                else:
+                    root_entries, collapsed = _collapse_takeout_duplicates(raw_entries)
+                    result.entries_collapsed += collapsed
             else:
                 root_entries = []
                 for raw in raw_entries:
