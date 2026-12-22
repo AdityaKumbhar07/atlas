@@ -13,14 +13,20 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from master_py.connectors import build_connector
+from master_py.connectors import (
+    GDriveConnector,
+    GPhotosTakeoutConnector,
+    build_connector,
+)
 from master_py.db import (
     create_node,
     create_scan_root,
     get_node,
+    get_or_create_storage_volume,
     init_db,
     list_nodes,
     list_scan_roots,
+    normalize_rel_dir,
 )
 from master_py.engine import ingest_snapshot
 
@@ -56,11 +62,17 @@ def cmd_add_node(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
 
 def cmd_add_root(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
     node = _resolve_node(conn, args.node)
+    vol_id = args.volume_id
+    if vol_id:
+        vol = get_or_create_storage_volume(
+            conn, vol_id, volume_id=vol_id, last_host_node_id=node["node_id"]
+        )
+        vol_id = vol["volume_id"]
     root = create_scan_root(
         conn,
         node["node_id"],
         args.path,
-        volume_id=args.volume_id,
+        volume_id=vol_id,
     )
     print(json.dumps(root, indent=2))
     return 0
@@ -88,21 +100,67 @@ def cmd_ready(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_root(
+    conn: sqlite3.Connection, node_id: str, ref: str
+) -> dict[str, Any]:
+    roots = list_scan_roots(conn, node_id=node_id)
+    for r in roots:
+        if r["root_id"] == ref:
+            return r
+    ref_norm_path = ref.replace("\\", "/").rstrip("/").lower()
+    ref_rel = normalize_rel_dir(ref).lower()
+    matches = [
+        r
+        for r in roots
+        if r["root_path"].replace("\\", "/").rstrip("/").lower() == ref_norm_path
+        or (ref_rel and normalize_rel_dir(r.get("scope_rel_dir")).lower() == ref_rel)
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous root reference {ref!r}; pass root_id instead.")
+    raise ValueError(f"Scan root not found on node {node_id!r}: {ref!r}")
+
+
 def cmd_sync(conn: sqlite3.Connection, args: argparse.Namespace) -> int:
     node = _resolve_node(conn, args.node_name)
     connector = build_connector(conn, node)
+    target_root_id: str | None = None
+    if getattr(args, "root", None):
+        target_root = _resolve_root(conn, node["node_id"], args.root)
+        target_root_id = target_root["root_id"]
+
+    suffix = f".{target_root_id}" if target_root_id else ""
     out_path = (
         Path(args.out)
         if args.out
-        else DEFAULT_SNAPSHOTS_DIR / f"{node['node_id']}.latest.jsonl.gz"
+        else DEFAULT_SNAPSHOTS_DIR / f"{node['node_id']}{suffix}.latest.jsonl.gz"
     )
-    snap_path = connector.scan_to_snapshot(out_path)
+
+    if isinstance(connector, GDriveConnector):
+        snap_path = connector.scan_to_snapshot(
+            out_path,
+            target_root_id=target_root_id,
+            full_reconcile=bool(getattr(args, "full_reconcile", False)),
+        )
+    elif isinstance(connector, GPhotosTakeoutConnector):
+        snap_path = connector.scan_to_snapshot(
+            out_path,
+            target_root_id=target_root_id,
+            confirm_partial_year=bool(getattr(args, "confirm_partial_year", False)),
+        )
+    else:
+        snap_path = connector.scan_to_snapshot(
+            out_path, target_root_id=target_root_id
+        )
+
     result = ingest_snapshot(conn, snap_path, node_id=node["node_id"])
     print(
         json.dumps(
             {
                 "node_id": result.node_id,
                 "display_name": node["display_name"],
+                "target_root_id": target_root_id,
                 "snapshot_path": str(snap_path),
                 "run_id": result.run_id,
                 "status": result.status,
@@ -185,8 +243,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_ready = sub.add_parser("ready", help="Check readiness of all or one node.")
     p_ready.add_argument("--node", default=None)
 
-    p_sync = sub.add_parser("sync", help="Scan a node and ingest its snapshot.")
+    p_sync = sub.add_parser("sync", help="Scan a node (or one root) and ingest its snapshot.")
     p_sync.add_argument("node_name")
+    p_sync.add_argument(
+        "--root",
+        default=None,
+        help="Optional root_id, root_path, or scope_rel_dir for targeted per-root sync.",
+    )
+    p_sync.add_argument(
+        "--full-reconcile",
+        action="store_true",
+        help="Force full Google Drive reconcile instead of incremental changes.list.",
+    )
+    p_sync.add_argument(
+        "--confirm-partial-year",
+        action="store_true",
+        help="Allow importing a partial-year Google Photos Takeout export.",
+    )
     p_sync.add_argument("--out", default=None)
 
     p_imp = sub.add_parser(

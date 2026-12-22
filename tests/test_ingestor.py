@@ -18,6 +18,7 @@ if str(REPO_ROOT) not in sys.path:
 from master_py.db import (
     create_node,
     create_scan_root,
+    create_storage_volume,
     get_scan_run,
     init_db,
     list_blobs,
@@ -133,9 +134,11 @@ def test_a_exact_cross_node_duplicate(conn: sqlite3.Connection, tmp_path: Path) 
 
 def test_b_takeout_crc32_upgrade_on_local_match(conn: sqlite3.Connection, tmp_path: Path) -> None:
     snap_node = create_node(conn, "Photo Snapshot", "SNAPSHOT_ONLY", "GPHOTOS_TAKEOUT")
-    snap_root = create_scan_root(conn, snap_node["node_id"], "takeout-001.zip", volume_id="ZIP-1")
+    v_zip = create_storage_volume(conn, "ZIP-1", volume_id="ZIP-1", last_host_node_id=snap_node["node_id"])
+    snap_root = create_scan_root(conn, snap_node["node_id"], "takeout-001.zip", volume_id=v_zip["volume_id"])
     local_node = create_node(conn, "Local Node", "CONTROLLABLE", "LOCAL_FS")
-    local_root = create_scan_root(conn, local_node["node_id"], "D:\\photos", volume_id="VOL-L")
+    v_loc = create_storage_volume(conn, "VOL-L", volume_id="VOL-L", last_host_node_id=local_node["node_id"])
+    local_root = create_scan_root(conn, local_node["node_id"], "D:\\photos", volume_id=v_loc["volume_id"])
 
     takeout_snap = _write_snapshot(
         tmp_path / "takeout.jsonl.gz",
@@ -165,7 +168,8 @@ def test_b_takeout_crc32_upgrade_on_local_match(conn: sqlite3.Connection, tmp_pa
 
 def test_c_takeout_album_double_export_collapse(conn: sqlite3.Connection, tmp_path: Path) -> None:
     snap_node = create_node(conn, "Takeout Node", "SNAPSHOT_ONLY", "GPHOTOS_TAKEOUT")
-    snap_root = create_scan_root(conn, snap_node["node_id"], "takeout.zip", volume_id="ZIP-2")
+    v_zip = create_storage_volume(conn, "ZIP-2", volume_id="ZIP-2", last_host_node_id=snap_node["node_id"])
+    snap_root = create_scan_root(conn, snap_node["node_id"], "takeout.zip", volume_id=v_zip["volume_id"])
 
     snap = _write_snapshot(
         tmp_path / "albums.jsonl.gz",
@@ -193,8 +197,10 @@ def test_c_takeout_album_double_export_collapse(conn: sqlite3.Connection, tmp_pa
 
 def test_d_offline_root_and_volume_mismatch_produce_zero_gone(conn: sqlite3.Connection, tmp_path: Path) -> None:
     node = create_node(conn, "Multi Root Node", "CONTROLLABLE", "LOCAL_FS")
-    r_online = create_scan_root(conn, node["node_id"], "C:\\docs", volume_id="VOL-1")
-    r_offline = create_scan_root(conn, node["node_id"], "E:\\usb", volume_id="VOL-USB")
+    v1 = create_storage_volume(conn, "VOL-1", volume_id="VOL-1", last_host_node_id=node["node_id"])
+    vu = create_storage_volume(conn, "VOL-USB", volume_id="VOL-USB", last_host_node_id=node["node_id"])
+    r_online = create_scan_root(conn, node["node_id"], "C:\\docs", volume_id=v1["volume_id"])
+    r_offline = create_scan_root(conn, node["node_id"], "E:\\usb", volume_id=vu["volume_id"])
 
     snap1 = _write_snapshot(
         tmp_path / "run1.jsonl.gz",
@@ -246,7 +252,8 @@ def test_d_offline_root_and_volume_mismatch_produce_zero_gone(conn: sqlite3.Conn
 
 def test_e_file_replaced_at_same_path_logs_gone_and_seen(conn: sqlite3.Connection, tmp_path: Path) -> None:
     node = create_node(conn, "Node X", "CONTROLLABLE", "LOCAL_FS")
-    root = create_scan_root(conn, node["node_id"], "C:\\work", volume_id="VOL-W")
+    vw = create_storage_volume(conn, "VOL-W", volume_id="VOL-W", last_host_node_id=node["node_id"])
+    root = create_scan_root(conn, node["node_id"], "C:\\work", volume_id=vw["volume_id"])
 
     snap1 = _write_snapshot(
         tmp_path / "r1.jsonl.gz",
@@ -280,9 +287,11 @@ def test_e_file_replaced_at_same_path_logs_gone_and_seen(conn: sqlite3.Connectio
 
 def test_f_file_removed_from_all_nodes_triggers_zero_copies(conn: sqlite3.Connection, tmp_path: Path) -> None:
     node_a = create_node(conn, "Node A", "CONTROLLABLE", "LOCAL_FS")
-    root_a = create_scan_root(conn, node_a["node_id"], "C:\\a", volume_id="V-A")
+    va = create_storage_volume(conn, "V-A", volume_id="V-A", last_host_node_id=node_a["node_id"])
+    root_a = create_scan_root(conn, node_a["node_id"], "C:\\a", volume_id=va["volume_id"])
     node_b = create_node(conn, "Node B", "CONTROLLABLE", "LOCAL_FS")
-    root_b = create_scan_root(conn, node_b["node_id"], "D:\\b", volume_id="V-B")
+    vb = create_storage_volume(conn, "V-B", volume_id="V-B", last_host_node_id=node_b["node_id"])
+    root_b = create_scan_root(conn, node_b["node_id"], "D:\\b", volume_id=vb["volume_id"])
     sha = "c" * 64
 
     ingest_snapshot(
@@ -330,13 +339,13 @@ def test_f_file_removed_from_all_nodes_triggers_zero_copies(conn: sqlite3.Connec
     assert res_b2.zero_copies_events == 1
     assert list_blobs(conn)[0]["status"] == "ZERO_COPIES"
 
-    # Reappears on Node A -> flips back to ACTIVE
+    # Reappears on Node A in a new snapshot -> flips back to ACTIVE
     ingest_snapshot(
         conn,
         _write_snapshot(
             tmp_path / "a3.jsonl.gz",
             node_a["node_id"],
-            [{"root_id": root_a["root_id"], "path": "C:\\a", "volume_id": "V-A", "reachable": True}],
+            [{"root_id": root_a["root_id"], "path": "C:\\a", "volume_id": "V-A", "reachable": True, "seq": 3}],
             [_entry(root_a["root_id"], "", "keep.jpg", sha256=sha)],
         ),
     )
@@ -345,25 +354,33 @@ def test_f_file_removed_from_all_nodes_triggers_zero_copies(conn: sqlite3.Connec
 
 def test_g_zero_byte_files_excluded_from_duplicate_grouping(conn: sqlite3.Connection, tmp_path: Path) -> None:
     node = create_node(conn, "Node Z", "CONTROLLABLE", "LOCAL_FS")
-    root = create_scan_root(conn, node["node_id"], "C:\\z", volume_id="V-Z")
+    vz = create_storage_volume(conn, "V-Z", volume_id="V-Z", last_host_node_id=node["node_id"])
+    root = create_scan_root(conn, node["node_id"], "C:\\z", volume_id=vz["volume_id"])
     empty_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
+    entries = [
+        _entry(root["root_id"], "", "empty1.txt", ext=".txt", tier=3, byte_size=0, sha256=empty_sha),
+        _entry(root["root_id"], "", "empty2.txt", ext=".txt", tier=3, byte_size=0, sha256=empty_sha),
+    ]
     snap1 = _write_snapshot(
         tmp_path / "z1.jsonl.gz",
         node["node_id"],
         [{"root_id": root["root_id"], "path": "C:\\z", "volume_id": "V-Z", "reachable": True}],
-        [
-            _entry(root["root_id"], "", "empty1.txt", ext=".txt", tier=3, byte_size=0, sha256=empty_sha),
-            _entry(root["root_id"], "", "empty2.txt", ext=".txt", tier=3, byte_size=0, sha256=empty_sha),
-        ],
+        entries,
     )
     ingest_snapshot(conn, snap1)
     blobs = list_blobs(conn)
     assert len(blobs) == 2
     assert all(b["kind"] == "EMPTY" and b["sha256"] is None for b in blobs)
 
-    # Re-ingesting unchanged 0-byte files must not emit GONE/SEEN churn
-    res2 = ingest_snapshot(conn, snap1)
+    # Fresh second snapshot with identical unchanged 0-byte files must not emit GONE/SEEN churn
+    snap2 = _write_snapshot(
+        tmp_path / "z2.jsonl.gz",
+        node["node_id"],
+        [{"root_id": root["root_id"], "path": "C:\\z", "volume_id": "V-Z", "reachable": True, "marker": "run2"}],
+        entries,
+    )
+    res2 = ingest_snapshot(conn, snap2)
     assert res2.seen_events == 0
     assert res2.gone_events == 0
     assert len(list_blobs(conn)) == 2
@@ -371,7 +388,8 @@ def test_g_zero_byte_files_excluded_from_duplicate_grouping(conn: sqlite3.Connec
 
 def test_cloud_native_and_trashed_copy_sweep(conn: sqlite3.Connection, tmp_path: Path) -> None:
     node = create_node(conn, "Drive Node", "CONTROLLABLE", "GDRIVE")
-    root = create_scan_root(conn, node["node_id"], "My Drive", volume_id="DRV-1")
+    vd = create_storage_volume(conn, "DRV-1", volume_id="DRV-1", last_host_node_id=node["node_id"])
+    root = create_scan_root(conn, node["node_id"], "My Drive", volume_id=vd["volume_id"])
     sha = "d" * 64
 
     snap1 = _write_snapshot(

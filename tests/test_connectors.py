@@ -112,7 +112,14 @@ def test_atlas_win7_offline_scan_cache_and_exclusions(tmp_path: Path) -> None:
 
     hdr, entries = _read_snap(snap1)
     assert hdr["node_id"] == "11111111-1111-4111-8111-111111111111"
-    by_rel = {f"{e['parent_dir']}/{e['filename']}".lstrip("/"): e for e in entries}
+    scope = hdr["roots_checked"][0].get("scope_rel_dir", "").strip("/")
+    prefix = f"{scope}/" if scope else ""
+    by_rel = {}
+    for e in entries:
+        full_rel = f"{e['parent_dir']}/{e['filename']}".lstrip("/")
+        if prefix and full_rel.startswith(prefix):
+            full_rel = full_rel[len(prefix):]
+        by_rel[full_rel] = e
     assert set(by_rel) == set(expected)
 
     jpg = by_rel["photos/holiday.jpg"]

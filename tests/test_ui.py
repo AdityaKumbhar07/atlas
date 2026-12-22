@@ -22,6 +22,7 @@ from master_py.db import (
     create_node,
     create_scan_root,
     create_scan_run,
+    create_storage_volume,
     init_db,
 )
 from master_py.ui.queries import (
@@ -38,15 +39,17 @@ def _seed_db(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     try:
         local = create_node(conn, "Node Local", "CONTROLLABLE", "LOCAL_FS")
         cloud = create_node(conn, "Node Snapshot", "SNAPSHOT_ONLY", "GPHOTOS_TAKEOUT")
-        r_local = create_scan_root(conn, local["node_id"], "C:\\data")
-        r_cloud = create_scan_root(conn, cloud["node_id"], "takeout.zip")
+        v_local = create_storage_volume(conn, "FP-UI-L", volume_id="VOL-UI-L", last_host_node_id=local["node_id"])
+        v_cloud = create_storage_volume(conn, "FP-UI-C", volume_id="VOL-UI-C", last_host_node_id=cloud["node_id"])
+        r_local = create_scan_root(conn, local["node_id"], "C:\\data", volume_id=v_local["volume_id"])
+        r_cloud = create_scan_root(conn, cloud["node_id"], "takeout.zip", volume_id=v_cloud["volume_id"])
         run_l = create_scan_run(conn, local["node_id"], status="COMPLETED")
         run_c = create_scan_run(conn, cloud["node_id"], status="COMPLETED")
 
-        b_dup = create_blob(conn, "BINARY", 500, 1, sha256="a" * 64)
-        b_po = create_blob(conn, "BINARY", 800, 1, crc32="12345678")
-        b_zero = create_blob(conn, "BINARY", 100, 1, sha256="b" * 64, status="ZERO_COPIES")
-        b_empty = create_blob(conn, "EMPTY", 0, 3)
+        b_dup = create_blob(conn, "BINARY", 500, sha256="a" * 64)
+        b_po = create_blob(conn, "BINARY", 800, crc32="12345678")
+        b_zero = create_blob(conn, "BINARY", 100, sha256="b" * 64, status="ZERO_COPIES")
+        b_empty = create_blob(conn, "EMPTY", 0)
 
         create_instance(conn, b_dup["blob_id"], local["node_id"], r_local["root_id"], "2026", "dup.jpg", "PRESENT", run_l["run_id"], run_l["run_id"])
         create_instance(conn, b_dup["blob_id"], cloud["node_id"], r_cloud["root_id"], "Takeout/2026", "dup.jpg", "PRESENT", run_c["run_id"], run_c["run_id"])
@@ -130,6 +133,9 @@ def test_purge_node_and_root_catalog_fk_safe(tmp_path: Path) -> None:
         assert counts["scan_runs"] == 1
         assert counts["instances"] == 3
         assert conn.execute("SELECT COUNT(*) FROM nodes WHERE node_id = ?", (ids["local"],)).fetchone()[0] == 0
+        # Orphaned storage_volumes and similarity_pairs must be pruned too
+        assert conn.execute("SELECT COUNT(*) FROM storage_volumes").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM similarity_pairs").fetchone()[0] == 0
     finally:
         conn.close()
 
@@ -144,6 +150,8 @@ def test_main_window_offscreen_instantiation_and_jump(tmp_path: Path) -> None:
     try:
         # Readiness strip must sit vertically above stackedWidget, not beside it
         assert win._readiness.parentWidget() is win.stackedWidget.parentWidget()
+        win._explorer._pool.waitForDone(5000)
+        app.processEvents()
         assert win._explorer._table_model.rowCount() == 4
         # Jump from first duplicate row's "Also On" pill to the peer node
         dup_rows = fetch_explorer_rows(win.get_conn(), filter_mode="DUPLICATES")

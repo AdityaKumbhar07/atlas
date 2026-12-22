@@ -1,0 +1,259 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>SettingsViewForm</class>
+ <widget class="QWidget" name="SettingsViewForm">
+  <property name="geometry">
+   <rect>
+    <x>0</x>
+    <y>0</y>
+    <width>1120</width>
+    <height>700</height>
+   </rect>
+  </property>
+  <property name="windowTitle">
+   <string>Nodes &amp; Settings</string>
+  </property>
+  <layout class="QVBoxLayout" name="mainLayout" stretch="0,1,0">
+   <property name="spacing">
+    <number>8</number>
+   </property>
+   <property name="leftMargin">
+    <number>10</number>
+   </property>
+   <property name="topMargin">
+    <number>10</number>
+   </property>
+   <property name="rightMargin">
+    <number>10</number>
+   </property>
+   <property name="bottomMargin">
+    <number>10</number>
+   </property>
+   <item>
+    <layout class="QHBoxLayout" name="topControlsLayout">
+     <item>
+      <widget class="StrongBodyLabel" name="titleLabel">
+       <property name="text">
+        <string>Nodes &amp; Settings</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <spacer name="topSpacer">
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+       <property name="sizeHint" stdset="0">
+        <size>
+         <width>40</width>
+         <height>20</height>
+        </size>
+       </property>
+      </spacer>
+     </item>
+     <item>
+      <widget class="QPushButton" name="themeBtn">
+       <property name="text">
+        <string>Toggle Dark / Light</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="PrimaryPushButton" name="backupBtn">
+       <property name="text">
+        <string>Backup atlas.db</string>
+       </property>
+      </widget>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <widget class="QSplitter" name="settingsSplitter">
+     <property name="orientation">
+      <enum>Qt::Horizontal</enum>
+     </property>
+     <widget class="QWidget" name="leftPane">
+      <layout class="QVBoxLayout" name="leftLayout">
+       <item>
+        <widget class="StrongBodyLabel" name="nodesTitleLabel">
+         <property name="text">
+          <string>Registered Nodes</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QListWidget" name="nodesList"/>
+       </item>
+       <item>
+        <layout class="QHBoxLayout" name="nodeButtonsLayout">
+         <item>
+          <widget class="PrimaryPushButton" name="addNodeBtn">
+           <property name="text">
+            <string>Add Node</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="deleteNodeBtn">
+           <property name="text">
+            <string>Delete Node</string>
+           </property>
+          </widget>
+         </item>
+        </layout>
+       </item>
+      </layout>
+     </widget>
+     <widget class="QWidget" name="rightPane">
+      <layout class="QVBoxLayout" name="rightLayout">
+       <item>
+        <layout class="QHBoxLayout" name="rootActionRow">
+         <item>
+          <widget class="StrongBodyLabel" name="rootsTitleLabel">
+           <property name="text">
+            <string>Whitelisted Scan Roots</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <spacer name="rootActionSpacer">
+           <property name="orientation">
+            <enum>Qt::Horizontal</enum>
+           </property>
+           <property name="sizeHint" stdset="0">
+            <size>
+             <width>40</width>
+             <height>20</height>
+            </size>
+           </property>
+          </spacer>
+         </item>
+         <item>
+          <widget class="QPushButton" name="syncRootBtn">
+           <property name="text">
+            <string>Sync This Root Only</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="PrimaryPushButton" name="syncNodeBtn">
+           <property name="text">
+            <string>Sync Entire Node</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="importSnapBtn">
+           <property name="text">
+            <string>Import Snapshot (.jsonl.gz)</string>
+           </property>
+          </widget>
+         </item>
+        </layout>
+       </item>
+       <item>
+        <widget class="QListWidget" name="rootsList"/>
+       </item>
+       <item>
+        <layout class="QHBoxLayout" name="rootAddRow">
+         <item>
+          <widget class="QLineEdit" name="rootPathEdit">
+           <property name="placeholderText">
+            <string>Folder path, Drive root, /sdcard/Download, or Takeout ZIP fileId</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="browseBtn">
+           <property name="text">
+            <string>Browse...</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="addRootBtn">
+           <property name="text">
+            <string>Add Root</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="toggleRootBtn">
+           <property name="text">
+            <string>Toggle</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="removeRootBtn">
+           <property name="text">
+            <string>Remove</string>
+           </property>
+          </widget>
+         </item>
+        </layout>
+       </item>
+       <item>
+        <widget class="StrongBodyLabel" name="exclTitleLabel">
+         <property name="text">
+          <string>Extra Exclusions (comma-separated extensions)</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <layout class="QHBoxLayout" name="exclRow">
+         <item>
+          <widget class="QLineEdit" name="exclEdit">
+           <property name="placeholderText">
+            <string>.tmp, .bak, .log (built-in: .git, node_modules, $RECYCLE.BIN, thumbs.db, .thumbdata*)</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QPushButton" name="saveExclBtn">
+           <property name="text">
+            <string>Save Exclusions</string>
+           </property>
+          </widget>
+         </item>
+        </layout>
+       </item>
+      </layout>
+     </widget>
+    </widget>
+   </item>
+   <item>
+    <widget class="BodyLabel" name="statusLabel">
+     <property name="sizePolicy">
+      <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+       <horstretch>0</horstretch>
+       <verstretch>0</verstretch>
+      </sizepolicy>
+     </property>
+     <property name="text">
+      <string/>
+     </property>
+    </widget>
+   </item>
+  </layout>
+ </widget>
+ <customwidgets>
+  <customwidget>
+   <class>BodyLabel</class>
+   <extends>QLabel</extends>
+   <header>qfluentwidgets</header>
+  </customwidget>
+  <customwidget>
+   <class>StrongBodyLabel</class>
+   <extends>QLabel</extends>
+   <header>qfluentwidgets</header>
+  </customwidget>
+  <customwidget>
+   <class>PrimaryPushButton</class>
+   <extends>QPushButton</extends>
+   <header>qfluentwidgets</header>
+  </customwidget>
+ </customwidgets>
+ <resources/>
+ <connections/>
+</ui>

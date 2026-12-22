@@ -1,4 +1,4 @@
-"""CRUD helpers for Project Atlas SQLite 3 tables."""
+"""CRUD helpers for Project Atlas SQLite 3 tables (Schema v3.5 — Milestone 1.5A)."""
 
 from __future__ import annotations
 
@@ -8,10 +8,34 @@ from datetime import datetime, timezone
 from typing import Any
 
 _NODE_UPDATABLE = frozenset(
-    {"display_name", "node_class", "connector_type", "config_json", "last_sync_utc"}
+    {
+        "display_name",
+        "node_class",
+        "connector_type",
+        "canonical_origin_id",
+        "is_archived",
+        "config_json",
+        "last_sync_utc",
+    }
+)
+_STORAGE_VOLUME_UPDATABLE = frozenset(
+    {
+        "volume_fingerprint",
+        "last_host_node_id",
+        "last_mount_point",
+        "case_sensitive",
+        "last_scanned_utc",
+    }
 )
 _SCAN_ROOT_UPDATABLE = frozenset(
-    {"root_path", "volume_id", "sync_cursor", "is_enabled", "last_scanned_utc"}
+    {
+        "root_path",
+        "volume_id",
+        "scope_rel_dir",
+        "sync_cursor",
+        "is_enabled",
+        "last_scanned_utc",
+    }
 )
 _SCAN_RUN_UPDATABLE = frozenset(
     {"finished_utc", "status", "files_seen", "bytes_scanned"}
@@ -24,8 +48,9 @@ _BLOB_UPDATABLE = frozenset(
         "md5",
         "crc32",
         "native_ref",
-        "tier",
         "mime_type",
+        "width",
+        "height",
         "text_hash",
         "visual_hash",
         "thumb_path",
@@ -35,6 +60,9 @@ _BLOB_UPDATABLE = frozenset(
 )
 _INSTANCE_UPDATABLE = frozenset(
     {
+        "node_id",
+        "root_id",
+        "volume_id",
         "remote_id",
         "parent_dir",
         "filename",
@@ -42,6 +70,8 @@ _INSTANCE_UPDATABLE = frozenset(
         "mtime_utc",
         "captured_utc",
         "is_trashed",
+        "is_project_internal",
+        "project_root",
         "state",
         "last_seen_run_id",
         "meta_json",
@@ -59,6 +89,15 @@ _TAG_UPDATABLE = frozenset({"name", "target_rel_dir", "policy_id"})
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def normalize_rel_dir(path: str | None) -> str:
+    """Normalize a volume-relative directory path to POSIX slashes with no edge slashes."""
+    if not path:
+        return ""
+    s = str(path).replace("\\", "/").strip()
+    parts = [p for p in s.split("/") if p and p != "."]
+    return "/".join(parts)
 
 
 def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -118,32 +157,68 @@ def _delete_row(
 # ---------------------------------------------------------------------------
 
 
+def get_node_by_origin(
+    conn: sqlite3.Connection, connector_type: str, canonical_origin_id: str
+) -> dict[str, Any] | None:
+    return _fetch_one(
+        conn,
+        "SELECT * FROM nodes WHERE connector_type = ? AND canonical_origin_id = ?",
+        (connector_type, canonical_origin_id),
+    )
+
+
 def create_node(
     conn: sqlite3.Connection,
     display_name: str,
     node_class: str,
     connector_type: str,
     *,
+    canonical_origin_id: str | None = None,
+    is_archived: int = 0,
     config_json: str | None = None,
     last_sync_utc: str | None = None,
     created_utc: str | None = None,
     node_id: str | None = None,
 ) -> dict[str, Any]:
-    """Insert a new node (generating a UUIDv4 ``node_id`` by default)."""
+    """Insert a new node, or reconnect an existing node with the same origin.
+
+    When ``canonical_origin_id`` is non-empty and a node with the same
+    ``(connector_type, canonical_origin_id)`` already exists (even if archived),
+    that existing row is unarchived, updated, and returned instead of cloning.
+    """
+    norm_origin = canonical_origin_id.strip() if canonical_origin_id else None
+    if norm_origin:
+        existing = get_node_by_origin(conn, connector_type, norm_origin)
+        if existing is not None:
+            updates: dict[str, Any] = {
+                "display_name": display_name,
+                "node_class": node_class,
+                "is_archived": int(bool(is_archived)),
+            }
+            if config_json is not None:
+                updates["config_json"] = config_json
+            if last_sync_utc is not None:
+                updates["last_sync_utc"] = last_sync_utc
+            reconnected = update_node(conn, existing["node_id"], **updates)
+            assert reconnected is not None
+            return reconnected
+
     resolved_id = str(uuid.uuid4()) if node_id is None else node_id
     resolved_created = _utc_now() if created_utc is None else created_utc
     conn.execute(
         """
         INSERT INTO nodes (
             node_id, display_name, node_class, connector_type,
-            config_json, last_sync_utc, created_utc
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            canonical_origin_id, is_archived, config_json, last_sync_utc, created_utc
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             resolved_id,
             display_name,
             node_class,
             connector_type,
+            norm_origin,
+            int(bool(is_archived)),
             config_json,
             last_sync_utc,
             resolved_created,
@@ -164,6 +239,7 @@ def list_nodes(
     *,
     node_class: str | None = None,
     connector_type: str | None = None,
+    include_archived: bool = True,
 ) -> list[dict[str, Any]]:
     clauses: list[str] = []
     params: list[Any] = []
@@ -173,6 +249,8 @@ def list_nodes(
     if connector_type is not None:
         clauses.append("connector_type = ?")
         params.append(connector_type)
+    if not include_archived:
+        clauses.append("is_archived = 0")
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     return _fetch_all(
         conn, f"SELECT * FROM nodes{where} ORDER BY created_utc, node_id", tuple(params)
@@ -182,11 +260,137 @@ def list_nodes(
 def update_node(
     conn: sqlite3.Connection, node_id: str, **fields: Any
 ) -> dict[str, Any] | None:
+    if "is_archived" in fields:
+        fields = {**fields, "is_archived": int(bool(fields["is_archived"]))}
     return _update_row(conn, "nodes", "node_id", node_id, _NODE_UPDATABLE, fields)
+
+
+def archive_node(conn: sqlite3.Connection, node_id: str) -> dict[str, Any] | None:
+    return update_node(conn, node_id, is_archived=1)
 
 
 def delete_node(conn: sqlite3.Connection, node_id: str) -> bool:
     return _delete_row(conn, "nodes", "node_id", node_id)
+
+
+# ---------------------------------------------------------------------------
+# storage_volumes
+# ---------------------------------------------------------------------------
+
+
+def create_storage_volume(
+    conn: sqlite3.Connection,
+    volume_fingerprint: str,
+    *,
+    volume_id: str | None = None,
+    last_host_node_id: str | None = None,
+    last_mount_point: str | None = None,
+    case_sensitive: int = 0,
+    last_scanned_utc: str | None = None,
+) -> dict[str, Any]:
+    resolved_id = str(uuid.uuid4()) if volume_id is None else volume_id
+    conn.execute(
+        """
+        INSERT INTO storage_volumes (
+            volume_id, volume_fingerprint, last_host_node_id,
+            last_mount_point, case_sensitive, last_scanned_utc
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            resolved_id,
+            volume_fingerprint,
+            last_host_node_id,
+            last_mount_point,
+            int(bool(case_sensitive)),
+            last_scanned_utc,
+        ),
+    )
+    conn.commit()
+    row = get_storage_volume(conn, resolved_id)
+    assert row is not None
+    return row
+
+
+def get_storage_volume(
+    conn: sqlite3.Connection, volume_id: str
+) -> dict[str, Any] | None:
+    return _fetch_one(
+        conn, "SELECT * FROM storage_volumes WHERE volume_id = ?", (volume_id,)
+    )
+
+
+def get_storage_volume_by_fingerprint(
+    conn: sqlite3.Connection, volume_fingerprint: str
+) -> dict[str, Any] | None:
+    return _fetch_one(
+        conn,
+        "SELECT * FROM storage_volumes WHERE volume_fingerprint = ?",
+        (volume_fingerprint,),
+    )
+
+
+def get_or_create_storage_volume(
+    conn: sqlite3.Connection,
+    volume_fingerprint: str,
+    *,
+    volume_id: str | None = None,
+    last_host_node_id: str | None = None,
+    last_mount_point: str | None = None,
+    case_sensitive: int = 0,
+    last_scanned_utc: str | None = None,
+) -> dict[str, Any]:
+    existing = get_storage_volume_by_fingerprint(conn, volume_fingerprint)
+    if existing is not None:
+        updates: dict[str, Any] = {}
+        if last_host_node_id is not None:
+            updates["last_host_node_id"] = last_host_node_id
+        if last_mount_point is not None:
+            updates["last_mount_point"] = last_mount_point
+        if updates:
+            updated = update_storage_volume(conn, existing["volume_id"], **updates)
+            assert updated is not None
+            return updated
+        return existing
+    return create_storage_volume(
+        conn,
+        volume_fingerprint,
+        volume_id=volume_id,
+        last_host_node_id=last_host_node_id,
+        last_mount_point=last_mount_point,
+        case_sensitive=case_sensitive,
+        last_scanned_utc=last_scanned_utc,
+    )
+
+
+def list_storage_volumes(
+    conn: sqlite3.Connection, *, last_host_node_id: str | None = None
+) -> list[dict[str, Any]]:
+    if last_host_node_id is not None:
+        return _fetch_all(
+            conn,
+            "SELECT * FROM storage_volumes WHERE last_host_node_id = ? ORDER BY volume_id",
+            (last_host_node_id,),
+        )
+    return _fetch_all(conn, "SELECT * FROM storage_volumes ORDER BY volume_id")
+
+
+def update_storage_volume(
+    conn: sqlite3.Connection, volume_id: str, **fields: Any
+) -> dict[str, Any] | None:
+    if "case_sensitive" in fields:
+        fields = {**fields, "case_sensitive": int(bool(fields["case_sensitive"]))}
+    return _update_row(
+        conn,
+        "storage_volumes",
+        "volume_id",
+        volume_id,
+        _STORAGE_VOLUME_UPDATABLE,
+        fields,
+    )
+
+
+def delete_storage_volume(conn: sqlite3.Connection, volume_id: str) -> bool:
+    return _delete_row(conn, "storage_volumes", "volume_id", volume_id)
 
 
 # ---------------------------------------------------------------------------
@@ -200,6 +404,7 @@ def create_scan_root(
     root_path: str,
     *,
     volume_id: str | None = None,
+    scope_rel_dir: str = "",
     sync_cursor: str | None = None,
     is_enabled: int = 1,
     last_scanned_utc: str | None = None,
@@ -207,18 +412,20 @@ def create_scan_root(
 ) -> dict[str, Any]:
     """Insert a whitelisted scan root (generating a UUIDv4 ``root_id`` by default)."""
     resolved_id = str(uuid.uuid4()) if root_id is None else root_id
+    norm_scope = normalize_rel_dir(scope_rel_dir)
     conn.execute(
         """
         INSERT INTO scan_roots (
-            root_id, node_id, root_path, volume_id,
+            root_id, node_id, root_path, volume_id, scope_rel_dir,
             sync_cursor, is_enabled, last_scanned_utc
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             resolved_id,
             node_id,
             root_path,
             volume_id,
+            norm_scope,
             sync_cursor,
             int(bool(is_enabled)),
             last_scanned_utc,
@@ -238,6 +445,7 @@ def list_scan_roots(
     conn: sqlite3.Connection,
     *,
     node_id: str | None = None,
+    volume_id: str | None = None,
     enabled_only: bool = False,
 ) -> list[dict[str, Any]]:
     clauses: list[str] = []
@@ -245,6 +453,9 @@ def list_scan_roots(
     if node_id is not None:
         clauses.append("node_id = ?")
         params.append(node_id)
+    if volume_id is not None:
+        clauses.append("volume_id = ?")
+        params.append(volume_id)
     if enabled_only:
         clauses.append("is_enabled = 1")
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -253,11 +464,86 @@ def list_scan_roots(
     )
 
 
+def find_overlapping_scan_roots(
+    conn: sqlite3.Connection,
+    volume_id: str,
+    scope_rel_dir: str,
+    *,
+    exclude_root_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Detect existing scan roots on ``volume_id`` whose scope overlaps ``scope_rel_dir``.
+
+    Returns matching rows annotated with ``overlap_type`` in
+    ``{"EXACT", "PARENT_OF", "CHILD_OF"}`` describing the existing root's
+    relationship to the candidate ``scope_rel_dir``.
+    """
+    vol = get_storage_volume(conn, volume_id)
+    case_sensitive = bool(vol["case_sensitive"]) if vol is not None else False
+    cand = normalize_rel_dir(scope_rel_dir)
+    cand_cmp = cand if case_sensitive else cand.lower()
+
+    overlaps: list[dict[str, Any]] = []
+    for root in list_scan_roots(conn, volume_id=volume_id):
+        if exclude_root_id is not None and root["root_id"] == exclude_root_id:
+            continue
+        ex = normalize_rel_dir(root.get("scope_rel_dir"))
+        ex_cmp = ex if case_sensitive else ex.lower()
+
+        overlap_type: str | None = None
+        if cand_cmp == ex_cmp:
+            overlap_type = "EXACT"
+        elif ex_cmp == "" or cand_cmp.startswith(ex_cmp + "/"):
+            overlap_type = "PARENT_OF"
+        elif cand_cmp == "" or ex_cmp.startswith(cand_cmp + "/"):
+            overlap_type = "CHILD_OF"
+
+        if overlap_type is not None:
+            overlaps.append({**root, "overlap_type": overlap_type})
+    return overlaps
+
+
+def find_overlapping_roots_for_node(
+    conn: sqlite3.Connection,
+    node_id: str,
+    root_path: str,
+    *,
+    volume_id: str | None = None,
+    scope_rel_dir: str = "",
+    exclude_root_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Detect overlapping roots using ``volume_id`` when bound, else normalized ``root_path``."""
+    if volume_id:
+        return find_overlapping_scan_roots(
+            conn,
+            volume_id,
+            scope_rel_dir,
+            exclude_root_id=exclude_root_id,
+        )
+    cand = normalize_rel_dir(root_path).lower()
+    overlaps: list[dict[str, Any]] = []
+    for root in list_scan_roots(conn, node_id=node_id):
+        if exclude_root_id is not None and root["root_id"] == exclude_root_id:
+            continue
+        ex = normalize_rel_dir(root.get("root_path")).lower()
+        overlap_type: str | None = None
+        if cand == ex:
+            overlap_type = "EXACT"
+        elif cand.startswith(ex + "/"):
+            overlap_type = "PARENT_OF"
+        elif ex.startswith(cand + "/"):
+            overlap_type = "CHILD_OF"
+        if overlap_type is not None:
+            overlaps.append({**root, "overlap_type": overlap_type})
+    return overlaps
+
+
 def update_scan_root(
     conn: sqlite3.Connection, root_id: str, **fields: Any
 ) -> dict[str, Any] | None:
     if "is_enabled" in fields:
         fields = {**fields, "is_enabled": int(bool(fields["is_enabled"]))}
+    if "scope_rel_dir" in fields:
+        fields = {**fields, "scope_rel_dir": normalize_rel_dir(fields["scope_rel_dir"])}
     return _update_row(
         conn, "scan_roots", "root_id", root_id, _SCAN_ROOT_UPDATABLE, fields
     )
@@ -342,13 +628,14 @@ def create_blob(
     conn: sqlite3.Connection,
     kind: str,
     byte_size: int,
-    tier: int,
     *,
     sha256: str | None = None,
     md5: str | None = None,
     crc32: str | None = None,
     native_ref: str | None = None,
     mime_type: str | None = None,
+    width: int | None = None,
+    height: int | None = None,
     text_hash: str | None = None,
     visual_hash: str | None = None,
     thumb_path: str | None = None,
@@ -359,9 +646,10 @@ def create_blob(
     cur = conn.execute(
         """
         INSERT INTO blobs (
-            kind, byte_size, sha256, md5, crc32, native_ref, tier,
-            mime_type, text_hash, visual_hash, thumb_path, status, first_seen_utc
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            kind, byte_size, sha256, md5, crc32, native_ref,
+            mime_type, width, height, text_hash, visual_hash,
+            thumb_path, status, first_seen_utc
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             kind,
@@ -370,8 +658,9 @@ def create_blob(
             md5,
             crc32,
             native_ref,
-            tier,
             mime_type,
+            width,
+            height,
             text_hash,
             visual_hash,
             thumb_path,
@@ -461,32 +750,50 @@ def create_instance(
     first_seen_run_id: int,
     last_seen_run_id: int,
     *,
+    volume_id: str | None = None,
     remote_id: str = "",
     ext: str | None = None,
     mtime_utc: str | None = None,
     captured_utc: str | None = None,
     is_trashed: int = 0,
+    is_project_internal: int = 0,
+    project_root: str | None = None,
     meta_json: str | None = None,
 ) -> dict[str, Any]:
+    resolved_vol_id = volume_id
+    if resolved_vol_id is None:
+        root_row = get_scan_root(conn, root_id)
+        if root_row is None or not root_row.get("volume_id"):
+            raise ValueError(
+                f"volume_id is required for instances (root {root_id!r} is unbound)."
+            )
+        resolved_vol_id = str(root_row["volume_id"])
+
+    norm_parent = normalize_rel_dir(parent_dir)
+    norm_proj = None if project_root is None else normalize_rel_dir(project_root)
+
     cur = conn.execute(
         """
         INSERT INTO instances (
-            blob_id, node_id, root_id, remote_id, parent_dir, filename,
-            ext, mtime_utc, captured_utc, is_trashed, state,
-            first_seen_run_id, last_seen_run_id, meta_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            blob_id, node_id, root_id, volume_id, remote_id, parent_dir, filename,
+            ext, mtime_utc, captured_utc, is_trashed, is_project_internal,
+            project_root, state, first_seen_run_id, last_seen_run_id, meta_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             blob_id,
             node_id,
             root_id,
+            resolved_vol_id,
             remote_id,
-            parent_dir,
+            norm_parent,
             filename,
             ext,
             mtime_utc,
             captured_utc,
             int(bool(is_trashed)),
+            int(bool(is_project_internal)),
+            norm_proj,
             state,
             first_seen_run_id,
             last_seen_run_id,
@@ -511,8 +818,10 @@ def list_instances(
     blob_id: int | None = None,
     node_id: str | None = None,
     root_id: str | None = None,
+    volume_id: str | None = None,
     state: str | None = None,
     parent_dir: str | None = None,
+    is_project_internal: int | None = None,
 ) -> list[dict[str, Any]]:
     clauses: list[str] = []
     params: list[Any] = []
@@ -525,12 +834,18 @@ def list_instances(
     if root_id is not None:
         clauses.append("root_id = ?")
         params.append(root_id)
+    if volume_id is not None:
+        clauses.append("volume_id = ?")
+        params.append(volume_id)
     if state is not None:
         clauses.append("state = ?")
         params.append(state)
     if parent_dir is not None:
         clauses.append("parent_dir = ?")
-        params.append(parent_dir)
+        params.append(normalize_rel_dir(parent_dir))
+    if is_project_internal is not None:
+        clauses.append("is_project_internal = ?")
+        params.append(int(bool(is_project_internal)))
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     return _fetch_all(
         conn, f"SELECT * FROM instances{where} ORDER BY instance_id", tuple(params)
@@ -542,6 +857,13 @@ def update_instance(
 ) -> dict[str, Any] | None:
     if "is_trashed" in fields:
         fields = {**fields, "is_trashed": int(bool(fields["is_trashed"]))}
+    if "is_project_internal" in fields:
+        fields = {
+            **fields,
+            "is_project_internal": int(bool(fields["is_project_internal"])),
+        }
+    if "parent_dir" in fields:
+        fields = {**fields, "parent_dir": normalize_rel_dir(fields["parent_dir"])}
     return _update_row(
         conn, "instances", "instance_id", instance_id, _INSTANCE_UPDATABLE, fields
     )
@@ -549,6 +871,94 @@ def update_instance(
 
 def delete_instance(conn: sqlite3.Connection, instance_id: int) -> bool:
     return _delete_row(conn, "instances", "instance_id", instance_id)
+
+
+# ---------------------------------------------------------------------------
+# imported_snapshots
+# ---------------------------------------------------------------------------
+
+
+def create_imported_snapshot(
+    conn: sqlite3.Connection,
+    snapshot_sha256: str,
+    node_id: str,
+    *,
+    snapshot_uuid: str | None = None,
+    volume_id: str | None = None,
+    snapshot_utc: str | None = None,
+    imported_utc: str | None = None,
+) -> dict[str, Any]:
+    resolved_imported = _utc_now() if imported_utc is None else imported_utc
+    conn.execute(
+        """
+        INSERT INTO imported_snapshots (
+            snapshot_sha256, snapshot_uuid, node_id,
+            volume_id, snapshot_utc, imported_utc
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            snapshot_sha256.lower(),
+            snapshot_uuid,
+            node_id,
+            volume_id,
+            snapshot_utc,
+            resolved_imported,
+        ),
+    )
+    conn.commit()
+    row = get_imported_snapshot(conn, snapshot_sha256.lower())
+    assert row is not None
+    return row
+
+
+def get_imported_snapshot(
+    conn: sqlite3.Connection, snapshot_sha256: str
+) -> dict[str, Any] | None:
+    return _fetch_one(
+        conn,
+        "SELECT * FROM imported_snapshots WHERE snapshot_sha256 = ?",
+        (snapshot_sha256.lower(),),
+    )
+
+
+def get_imported_snapshot_by_uuid(
+    conn: sqlite3.Connection, snapshot_uuid: str
+) -> dict[str, Any] | None:
+    return _fetch_one(
+        conn,
+        "SELECT * FROM imported_snapshots WHERE snapshot_uuid = ?",
+        (snapshot_uuid,),
+    )
+
+
+def list_imported_snapshots(
+    conn: sqlite3.Connection,
+    *,
+    node_id: str | None = None,
+    volume_id: str | None = None,
+) -> list[dict[str, Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if node_id is not None:
+        clauses.append("node_id = ?")
+        params.append(node_id)
+    if volume_id is not None:
+        clauses.append("volume_id = ?")
+        params.append(volume_id)
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    return _fetch_all(
+        conn,
+        f"SELECT * FROM imported_snapshots{where} ORDER BY imported_utc DESC",
+        tuple(params),
+    )
+
+
+def delete_imported_snapshot(
+    conn: sqlite3.Connection, snapshot_sha256: str
+) -> bool:
+    return _delete_row(
+        conn, "imported_snapshots", "snapshot_sha256", snapshot_sha256.lower()
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -1,9 +1,13 @@
-"""Multi-account Google Drive API v3 read-only connector (Milestone 1.4).
+"""Multi-account Google Drive API v3 read-only connector (Milestone 1.5B).
 
-Strictly uses https://www.googleapis.com/auth/drive.readonly, queries
-`'me' in owners and trashed = false`, reconstructs full folder paths,
-tracks `remote_id = fileId`, emits `CLOUD_NATIVE` for Google Docs/Sheets/Slides,
-and stores `changes.list` `startPageToken` in `scan_roots.sync_cursor`.
+Hardening:
+- Strictly uses https://www.googleapis.com/auth/drive.readonly.
+- Anchors ``canonical_origin_id`` on ``drive.about.get(fields="user(permissionId,emailAddress)")``.
+- Tags Drive shortcuts (``application/vnd.google-apps.shortcut``) as ``kind = 'SHORTCUT'``
+  (excluded from binary duplicates).
+- Supports both fast incremental sync (``changes.list``) and explicit full-reconcile sync
+  (``full_reconcile=True``).
+- Supports per-root targeted sync via ``target_root_id``.
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ from __future__ import annotations
 import gzip
 import json
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -23,16 +28,22 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-from master_py.connectors.base import BaseConnector
+from master_py.connectors.base import BaseConnector, validate_root_for_connector
 
 SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
 FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
+SHORTCUT_MIME_TYPE = "application/vnd.google-apps.shortcut"
 GOOGLE_NATIVE_PREFIX = "application/vnd.google-apps."
 DRIVE_QUERY = "'me' in owners and trashed = false"
-DRIVE_FIELDS = (
-    "nextPageToken, "
-    "files(id, name, parents, mimeType, size, md5Checksum, sha256Checksum, "
-    "modifiedTime, webViewLink, thumbnailLink)"
+DRIVE_FILE_FIELDS = (
+    "id, name, parents, mimeType, size, md5Checksum, sha256Checksum, "
+    "modifiedTime, webViewLink, thumbnailLink, trashed, "
+    "shortcutDetails(targetId, targetMimeType)"
+)
+DRIVE_FIELDS = f"nextPageToken, files({DRIVE_FILE_FIELDS})"
+CHANGES_FIELDS = (
+    f"nextPageToken, newStartPageToken, "
+    f"changes(fileId, removed, file({DRIVE_FILE_FIELDS}))"
 )
 PAGE_SIZE = 1000
 MAX_RETRIES = 5
@@ -124,6 +135,68 @@ def reconstruct_parent_dirs(
     return out
 
 
+def _build_drive_entry(
+    f: dict[str, Any],
+    *,
+    root_id: str,
+    parent_dir: str,
+    captured_utc: str,
+) -> dict[str, Any] | None:
+    mime = f.get("mimeType") or ""
+    if mime == FOLDER_MIME_TYPE:
+        return None
+    fid = str(f.get("id") or "")
+    name = str(f.get("name") or "")
+    is_shortcut = mime == SHORTCUT_MIME_TYPE
+    is_native = (not is_shortcut) and mime.startswith(GOOGLE_NATIVE_PREFIX)
+
+    if is_shortcut:
+        size = 0
+        kind = "SHORTCUT"
+        ext = ""
+    elif is_native:
+        size = 0
+        kind = "CLOUD_NATIVE"
+        ext = ""
+    else:
+        size = int(f.get("size") or 0)
+        kind = "EMPTY" if size == 0 else "BINARY"
+        ext = _ext_lower(name)
+
+    meta: dict[str, Any] = {"mime_type": mime}
+    if f.get("webViewLink"):
+        meta["web_view_link"] = f["webViewLink"]
+    if f.get("thumbnailLink"):
+        meta["thumbnail_link"] = f["thumbnailLink"]
+    if is_shortcut and f.get("shortcutDetails"):
+        meta["shortcut_details"] = dict(f["shortcutDetails"])
+
+    entry: dict[str, Any] = {
+        "type": "entry",
+        "root_id": root_id,
+        "remote_id": fid,
+        "parent_dir": parent_dir,
+        "filename": name,
+        "ext": ext,
+        "kind": kind,
+        "tier": _classify_tier(ext, is_native=is_native),
+        "byte_size": size,
+        "sha256": None if (is_native or is_shortcut) else (f.get("sha256Checksum") or None),
+        "md5": None if (is_native or is_shortcut) else (f.get("md5Checksum") or None),
+        "crc32": None,
+        "mtime_utc": f.get("modifiedTime") or captured_utc,
+        "captured_utc": captured_utc,
+        "is_trashed": bool(f.get("trashed", False)),
+        "mime_type": mime,
+        "meta_json": meta,
+    }
+    if is_shortcut:
+        entry["native_ref"] = f"gdrive_shortcut:{fid}"
+    elif is_native:
+        entry["native_ref"] = f"gdrive:{fid}"
+    return entry
+
+
 class GDriveConnector(BaseConnector):
     """Multi-account Google Drive v3 connector (strictly read-only)."""
 
@@ -140,6 +213,8 @@ class GDriveConnector(BaseConnector):
         self._injected_service = service
         self._on_cursor_update = on_cursor_update
         self.last_sync_cursor: str | None = None
+        self.last_sync_mode: str | None = None
+        self.origin_id: str | None = node.get("canonical_origin_id") or None
 
     def _token_path(self) -> Path:
         raw = self.config.get("token_path")
@@ -177,11 +252,26 @@ class GDriveConnector(BaseConnector):
         http = google_auth_httplib2.AuthorizedHttp(creds, http=httplib2.Http(timeout=60))
         return build("drive", "v3", http=http, cache_discovery=False)
 
+    def _fetch_account_origin(self, service: Any) -> tuple[str | None, str, dict[str, Any]]:
+        about = _retry_api(
+            lambda: service.about()
+            .get(fields="storageQuota,user(permissionId,emailAddress)")
+            .execute()
+        )
+        if not isinstance(about, dict):
+            return self.origin_id, "", {}
+        user = about.get("user") or {}
+        perm_id = str(user.get("permissionId") or "").strip() or None
+        email = str(user.get("emailAddress") or "").strip()
+        quota = about.get("storageQuota") or {}
+        return perm_id, email, quota
+
     def check_readiness(self) -> dict[str, Any]:
         token_path = self._token_path()
         if self._injected_service is None and not token_path.is_file():
             return {
                 "node_id": self.node_id,
+                "origin_id": self.origin_id,
                 "ready": False,
                 "status": "offline",
                 "message": f"OAuth token missing: {token_path}",
@@ -190,16 +280,16 @@ class GDriveConnector(BaseConnector):
             }
         try:
             service = self._build_service()
-            about = _retry_api(
-                lambda: service.about().get(fields="storageQuota,user").execute()
-            )
-            quota = about.get("storageQuota") or {}
+            perm_id, email, quota = self._fetch_account_origin(service)
+            if perm_id:
+                self.origin_id = perm_id
             limit = int(quota.get("limit") or 0)
             usage = int(quota.get("usage") or 0)
             free_b = max(limit - usage, 0) if limit else 0
-            email = (about.get("user") or {}).get("emailAddress") or ""
+            vol_fp = f"gdrive:{perm_id or self.node_id}"
             return {
                 "node_id": self.node_id,
+                "origin_id": perm_id,
                 "ready": True,
                 "status": "ready",
                 "message": f"Google Drive ready ({email})" if email else "Google Drive ready",
@@ -208,18 +298,19 @@ class GDriveConnector(BaseConnector):
                     {
                         "root_id": r["root_id"],
                         "path": r["root_path"],
-                        "volume_id": r.get("volume_id") or f"gdrive:{self.node_id}",
+                        "volume_id": r.get("volume_id") or vol_fp,
+                        "volume_fingerprint": vol_fp,
                         "reachable": True,
                         "free_bytes": free_b,
                         "total_bytes": limit,
                     }
-                    for r in self.roots
-                    if r.get("is_enabled", 1)
+                    for r in self.select_enabled_roots()
                 ],
             }
         except Exception as exc:
             return {
                 "node_id": self.node_id,
+                "origin_id": self.origin_id,
                 "ready": False,
                 "status": "error",
                 "message": str(exc),
@@ -231,106 +322,165 @@ class GDriveConnector(BaseConnector):
         self,
         out_path: str | Path,
         *,
+        target_root_id: str | None = None,
+        full_reconcile: bool = False,
         progress_cb: Callable[[str], None] | None = None,
     ) -> Path:
-        enabled_roots = [r for r in self.roots if r.get("is_enabled", 1)]
+        enabled_roots = self.select_enabled_roots(target_root_id)
         if not enabled_roots:
             raise ValueError(f"No enabled scan roots for Drive node {self.display_name!r}")
+        for r in enabled_roots:
+            err = validate_root_for_connector("GDRIVE", r["root_path"])
+            if err:
+                raise ValueError(f"Invalid GDRIVE root {r['root_path']!r}: {err}")
         primary_root = enabled_roots[0]
         root_id = primary_root["root_id"]
-        vol_id = primary_root.get("volume_id") or f"gdrive:{self.node_id}"
+        base_cursor = None if full_reconcile else (primary_root.get("sync_cursor") or None)
 
         service = self._build_service()
+        perm_id, _email, _quota = self._fetch_account_origin(service)
+        if perm_id:
+            self.origin_id = perm_id
+        expected_origin = self.node.get("canonical_origin_id")
+        if expected_origin and perm_id and perm_id != expected_origin:
+            raise PermissionError(
+                f"Drive account permissionId {perm_id!r} does not match node "
+                f"canonical_origin_id {expected_origin!r}."
+            )
+
+        vol_fp = f"gdrive:{perm_id or self.node_id}"
+        vol_id = primary_root.get("volume_id") or vol_fp
+
         root_info = _retry_api(lambda: service.files().get(fileId="root", fields="id").execute())
         drive_root_id = root_info.get("id") if isinstance(root_info, dict) else None
 
-        files: list[dict[str, Any]] = []
-        page_token: str | None = None
-        page_num = 0
-        while True:
-            params: dict[str, Any] = {
-                "q": DRIVE_QUERY,
-                "fields": DRIVE_FIELDS,
-                "pageSize": PAGE_SIZE,
-                "spaces": "drive",
-            }
-            if page_token:
-                params["pageToken"] = page_token
-            resp = _retry_api(lambda p=params: service.files().list(**p).execute())
-            files.extend(resp.get("files") or [])
-            page_num += 1
-            if progress_cb is not None:
-                progress_cb(f"{len(files):,} fetched • p{page_num}")
-            page_token = resp.get("nextPageToken")
-            if not page_token:
-                break
+        captured_utc = datetime.now(timezone.utc).isoformat()
+        snapshot_uuid = str(uuid.uuid4())
+        entry_lines: list[str] = []
+        removed_remote_ids: list[str] = []
+        new_cursor: str | None = None
 
-        # Fetch changes.list startPageToken as sync_cursor
-        start_tok_resp = _retry_api(
-            lambda: service.changes().getStartPageToken().execute()
-        )
-        new_cursor = str(start_tok_resp.get("startPageToken") or "")
-        self.last_sync_cursor = new_cursor or None
+        if base_cursor:
+            # Fast incremental sync via changes.list
+            sync_mode = "incremental"
+            page_token: str | None = str(base_cursor)
+            changed_files: list[dict[str, Any]] = []
+            removed_set: set[str] = set()
+            page_num = 0
+            while page_token:
+                params: dict[str, Any] = {
+                    "pageToken": page_token,
+                    "fields": CHANGES_FIELDS,
+                    "pageSize": PAGE_SIZE,
+                    "spaces": "drive",
+                    "includeRemoved": True,
+                }
+                resp = _retry_api(lambda p=params: service.changes().list(**p).execute())
+                for ch in resp.get("changes") or []:
+                    fid = str(ch.get("fileId") or "")
+                    fobj = ch.get("file") or {}
+                    if ch.get("removed") or fobj.get("trashed"):
+                        if fid:
+                            removed_set.add(fid)
+                    elif fobj and fobj.get("mimeType") != FOLDER_MIME_TYPE:
+                        changed_files.append(fobj)
+                page_num += 1
+                if progress_cb is not None:
+                    progress_cb(f"{len(changed_files):,} changed • p{page_num}")
+                if resp.get("newStartPageToken"):
+                    new_cursor = str(resp["newStartPageToken"])
+                page_token = resp.get("nextPageToken")
+
+            removed_remote_ids = sorted(removed_set)
+            parent_dirs = reconstruct_parent_dirs(changed_files, root_id=drive_root_id)
+            for f in changed_files:
+                fid = str(f.get("id") or "")
+                ent = _build_drive_entry(
+                    f,
+                    root_id=root_id,
+                    parent_dir=parent_dirs.get(fid, ""),
+                    captured_utc=captured_utc,
+                )
+                if ent is not None:
+                    entry_lines.append(json.dumps(ent))
+        else:
+            # Explicit or initial full-reconcile sync via files.list
+            sync_mode = "full"
+            files: list[dict[str, Any]] = []
+            page_token = None
+            page_num = 0
+            while True:
+                params = {
+                    "q": DRIVE_QUERY,
+                    "fields": DRIVE_FIELDS,
+                    "pageSize": PAGE_SIZE,
+                    "spaces": "drive",
+                }
+                if page_token:
+                    params["pageToken"] = page_token
+                resp = _retry_api(lambda p=params: service.files().list(**p).execute())
+                files.extend(resp.get("files") or [])
+                page_num += 1
+                if progress_cb is not None:
+                    progress_cb(f"{len(files):,} fetched • p{page_num}")
+                page_token = resp.get("nextPageToken")
+                if not page_token:
+                    break
+
+            start_tok_resp = _retry_api(
+                lambda: service.changes().getStartPageToken().execute()
+            )
+            new_cursor = str(start_tok_resp.get("startPageToken") or "") or None
+
+            parent_dirs = reconstruct_parent_dirs(files, root_id=drive_root_id)
+            for f in files:
+                fid = str(f.get("id") or "")
+                ent = _build_drive_entry(
+                    f,
+                    root_id=root_id,
+                    parent_dir=parent_dirs.get(fid, ""),
+                    captured_utc=captured_utc,
+                )
+                if ent is not None:
+                    entry_lines.append(json.dumps(ent))
+
+        self.last_sync_mode = sync_mode
+        self.last_sync_cursor = new_cursor
         if new_cursor and self._on_cursor_update is not None:
             self._on_cursor_update(root_id, new_cursor)
 
-        parent_dirs = reconstruct_parent_dirs(files, root_id=drive_root_id)
-        captured_utc = datetime.now(timezone.utc).isoformat()
-
-        header = {
+        header: dict[str, Any] = {
             "type": "header",
             "schema_version": 1,
             "node_id": self.node_id,
+            "snapshot_uuid": snapshot_uuid,
+            "snapshot_utc": captured_utc,
+            "sync_mode": sync_mode,
             "roots_checked": [
                 {
                     "root_id": root_id,
                     "path": primary_root["root_path"],
                     "volume_id": vol_id,
+                    "volume_fingerprint": vol_fp,
+                    "mount_point": primary_root["root_path"],
+                    "scope_rel_dir": "",
                     "reachable": True,
                     "free_bytes": 0,
                 }
             ],
         }
-        lines = [json.dumps(header)]
-        for f in files:
-            mime = f.get("mimeType") or ""
-            if mime == FOLDER_MIME_TYPE:
-                continue
-            fid = str(f.get("id") or "")
-            name = str(f.get("name") or "")
-            is_native = mime.startswith(GOOGLE_NATIVE_PREFIX)
-            size = 0 if is_native else int(f.get("size") or 0)
-            kind = "CLOUD_NATIVE" if is_native else ("EMPTY" if size == 0 else "BINARY")
-            ext = "" if is_native else _ext_lower(name)
-            meta: dict[str, Any] = {"mime_type": mime}
-            if f.get("webViewLink"):
-                meta["web_view_link"] = f["webViewLink"]
-            if f.get("thumbnailLink"):
-                meta["thumbnail_link"] = f["thumbnailLink"]
-            entry: dict[str, Any] = {
-                "type": "entry",
-                "root_id": root_id,
-                "remote_id": fid,
-                "parent_dir": parent_dirs.get(fid, ""),
-                "filename": name,
-                "ext": ext,
-                "kind": kind,
-                "tier": _classify_tier(ext, is_native=is_native),
-                "byte_size": size,
-                "sha256": None if is_native else (f.get("sha256Checksum") or None),
-                "md5": None if is_native else (f.get("md5Checksum") or None),
-                "crc32": None,
-                "mtime_utc": f.get("modifiedTime") or captured_utc,
-                "captured_utc": captured_utc,
-                "is_trashed": False,
-                "mime_type": mime,
-                "meta_json": meta,
-            }
-            if is_native:
-                entry["native_ref"] = f"gdrive:{fid}"
-            lines.append(json.dumps(entry))
+        if perm_id:
+            header["origin_id"] = perm_id
+        if base_cursor:
+            header["base_cursor"] = str(base_cursor)
+        if new_cursor:
+            header["new_cursor"] = new_cursor
+        if removed_remote_ids:
+            header["removed_remote_ids"] = removed_remote_ids
 
         dest = Path(out_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(gzip.compress(("\n".join(lines) + "\n").encode("utf-8")))
+        dest.write_bytes(
+            gzip.compress(("\n".join([json.dumps(header)] + entry_lines) + "\n").encode("utf-8"))
+        )
         return dest

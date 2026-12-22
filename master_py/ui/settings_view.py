@@ -1,4 +1,4 @@
-"""View 6 — Nodes & Settings (guided Add Node, roots, import, theme, DB backup)."""
+"""View 6 — Nodes & Settings controller bound to Qt Designer ``ui_settings_view.py`` (Milestone 1.5C)."""
 
 from __future__ import annotations
 
@@ -18,23 +18,25 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
-    QSplitter,
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import BodyLabel, PrimaryPushButton, StrongBodyLabel, isDarkTheme
+from qfluentwidgets import BodyLabel, PrimaryPushButton, isDarkTheme
 
 from master_py.connectors.android_adb import AndroidAdbConnector
+from master_py.connectors.base import validate_root_for_connector
 from master_py.db.repository import (
     create_node,
     create_scan_root,
     delete_node,
     delete_scan_root,
+    find_overlapping_roots_for_node,
     list_nodes,
     list_scan_roots,
     update_node,
     update_scan_root,
 )
+from master_py.ui.generated.ui_settings_view import Ui_SettingsViewForm
 from master_py.ui.queries import backup_database
 from master_py.ui.theme import apply_atlas_theme, apply_dialog_theme
 
@@ -60,6 +62,7 @@ def _confirm_dialog(parent: QWidget, title: str, text: str) -> bool:
     apply_dialog_theme(dlg)
     return dlg.exec() == QMessageBox.StandardButton.Yes
 
+
 TOKENS_DIR = Path(__file__).resolve().parents[2] / "data" / "tokens"
 
 
@@ -72,7 +75,7 @@ def _discover_tokens() -> list[Path]:
 
 
 class AdbFolderDialog(QDialog):
-    """Browse folders on a connected Android phone directly over USB ADB."""
+    """Browse folders on a connected Android phone directly over USB/Wireless ADB."""
 
     def __init__(
         self,
@@ -94,11 +97,15 @@ class AdbFolderDialog(QDialog):
         nav = QHBoxLayout()
         self._path_edit = QLineEdit(self)
         self._path_edit.setText(self._current_path)
-        self._path_edit.returnPressed.connect(lambda: self._load(self._path_edit.text().strip() or "/sdcard"))
+        self._path_edit.returnPressed.connect(
+            lambda: self._load(self._path_edit.text().strip() or "/sdcard")
+        )
         up_btn = QPushButton("Up", self)
         up_btn.clicked.connect(self._go_up)
         go_btn = QPushButton("Go", self)
-        go_btn.clicked.connect(lambda: self._load(self._path_edit.text().strip() or "/sdcard"))
+        go_btn.clicked.connect(
+            lambda: self._load(self._path_edit.text().strip() or "/sdcard")
+        )
         nav.addWidget(self._path_edit, 1)
         nav.addWidget(go_btn)
         nav.addWidget(up_btn)
@@ -183,7 +190,6 @@ class AddNodeDialog(QDialog):
         self.class_combo = QComboBox(self)
         self.class_combo.addItems(["CONTROLLABLE", "SNAPSHOT_ONLY"])
 
-        # Guided connector-specific fields
         self.token_combo = QComboBox(self)
         self.token_combo.setEditable(True)
         for tok in _discover_tokens():
@@ -248,7 +254,7 @@ class AddNodeDialog(QDialog):
             self.extra_note.setText("Leave URL blank if importing offline snap.jsonl.gz via 'Import Snapshot'.")
         else:
             self.class_combo.setCurrentText("CONTROLLABLE")
-            self.extra_note.setText("Plug in phone via USB with USB Debugging enabled, then add e.g. /sdcard/Download.")
+            self.extra_note.setText("Plug in phone via USB or Wireless ADB, then add e.g. /sdcard/Download.")
 
     def build_config_json(self) -> str | None:
         connector = self.connector_combo.currentText()
@@ -272,136 +278,122 @@ class AddNodeDialog(QDialog):
 
 
 class SettingsView(QWidget):
-    """View 6 — Nodes, scan_roots, snapshot import, exclusions, theme, and DB backup."""
+    """View 6 — Nodes, scan_roots with overlap badges, per-root sync, theme, and DB backup."""
 
     dataChanged = Signal()
     importSnapshotRequested = Signal(str, str)
     syncNodeRequested = Signal(str)
+    syncRootRequested = Signal(str, str)
     purgeNodeRequested = Signal(str)
     purgeRootRequested = Signal(str, str)
 
     def __init__(self, db_path: Path | str | None, get_conn, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("settingsView")
+        self.ui = Ui_SettingsViewForm()
+        self.ui.setupUi(self)
+
         self._db_path = db_path
         self._get_conn = get_conn
         self._nodes = []
         self._selected_node_id: str | None = None
+        self._status = self.ui.statusLabel
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(8)
+        # Wire UI signals
+        self.ui.themeBtn.clicked.connect(self._toggle_theme)
+        self.ui.backupBtn.clicked.connect(self._backup_db)
+        self.ui.nodesList.currentRowChanged.connect(self._on_node_selected)
+        self.ui.addNodeBtn.clicked.connect(self._add_node)
+        self.ui.deleteNodeBtn.clicked.connect(self._delete_node)
+        self.ui.syncNodeBtn.clicked.connect(self._sync_selected)
+        self.ui.syncRootBtn.clicked.connect(self._sync_selected_root)
+        self.ui.importSnapBtn.clicked.connect(self._import_snapshot)
+        self.ui.browseBtn.clicked.connect(self._browse_root)
+        self.ui.addRootBtn.clicked.connect(self._add_root)
+        self.ui.toggleRootBtn.clicked.connect(self._toggle_root)
+        self.ui.removeRootBtn.clicked.connect(self._remove_root)
+        self.ui.saveExclBtn.clicked.connect(self._save_exclusions)
 
-        # Top controls: Theme + Backup
-        top = QHBoxLayout()
-        top.addWidget(StrongBodyLabel("Nodes & Settings", self))
-        top.addStretch(1)
-        theme_btn = QPushButton("Toggle Dark / Light", self)
-        theme_btn.clicked.connect(self._toggle_theme)
-        top.addWidget(theme_btn)
-        backup_btn = PrimaryPushButton("Backup atlas.db", self)
-        backup_btn.clicked.connect(self._backup_db)
-        top.addWidget(backup_btn)
-        layout.addLayout(top)
-
-        splitter = QSplitter(parent=self)
-        layout.addWidget(splitter, 1)
-
-        # Left: Nodes list + buttons
-        left = QWidget(splitter)
-        ll = QVBoxLayout(left)
-        ll.addWidget(StrongBodyLabel("Registered Nodes", left))
-        self._nodes_list = QListWidget(left)
-        self._nodes_list.currentRowChanged.connect(self._on_node_selected)
-        ll.addWidget(self._nodes_list, 1)
-        nb = QHBoxLayout()
-        add_n = PrimaryPushButton("Add Node", left)
-        add_n.clicked.connect(self._add_node)
-        del_n = QPushButton("Delete Node", left)
-        del_n.clicked.connect(self._delete_node)
-        nb.addWidget(add_n)
-        nb.addWidget(del_n)
-        ll.addLayout(nb)
-
-        # Right: Scan roots, quick Sync/Import, exclusions
-        right = QWidget(splitter)
-        rl = QVBoxLayout(right)
-        action_row = QHBoxLayout()
-        action_row.addWidget(StrongBodyLabel("Whitelisted Scan Roots", right))
-        action_row.addStretch(1)
-        sync_btn = PrimaryPushButton("Sync Selected Node", right)
-        sync_btn.clicked.connect(self._sync_selected)
-        imp_btn = QPushButton("Import Snapshot (.jsonl.gz)", right)
-        imp_btn.clicked.connect(self._import_snapshot)
-        action_row.addWidget(sync_btn)
-        action_row.addWidget(imp_btn)
-        rl.addLayout(action_row)
-
-        self._roots_list = QListWidget(right)
-        rl.addWidget(self._roots_list, 1)
-
-        root_add_row = QHBoxLayout()
-        self._root_path_edit = QLineEdit(right)
-        self._root_path_edit.setPlaceholderText("Folder path, Drive root, /sdcard/Download, or Takeout ZIP fileId")
-        browse_btn = QPushButton("Browse...", right)
-        browse_btn.clicked.connect(self._browse_root)
-        add_r = QPushButton("Add Root", right)
-        add_r.clicked.connect(self._add_root)
-        toggle_r = QPushButton("Toggle", right)
-        toggle_r.clicked.connect(self._toggle_root)
-        del_r = QPushButton("Remove", right)
-        del_r.clicked.connect(self._remove_root)
-        root_add_row.addWidget(self._root_path_edit, 1)
-        root_add_row.addWidget(browse_btn)
-        root_add_row.addWidget(add_r)
-        root_add_row.addWidget(toggle_r)
-        root_add_row.addWidget(del_r)
-        rl.addLayout(root_add_row)
-
-        rl.addWidget(StrongBodyLabel("Extra Exclusions (comma-separated extensions)", right))
-        ex_row = QHBoxLayout()
-        self._excl_edit = QLineEdit(right)
-        self._excl_edit.setPlaceholderText(".tmp, .bak, .log (built-in: .git, node_modules, $RECYCLE.BIN, thumbs.db)")
-        save_ex = QPushButton("Save Exclusions", right)
-        save_ex.clicked.connect(self._save_exclusions)
-        ex_row.addWidget(self._excl_edit, 1)
-        ex_row.addWidget(save_ex)
-        rl.addLayout(ex_row)
-
-        self._status = BodyLabel("", self)
-        layout.addWidget(self._status)
-        splitter.setSizes([320, 760])
+        self.ui.settingsSplitter.setOpaqueResize(False)
+        self.ui.settingsSplitter.setSizes([320, 760])
+        self.ui.mainLayout.setStretch(0, 0)
+        self.ui.mainLayout.setStretch(1, 1)
+        self.ui.mainLayout.setStretch(2, 0)
 
     def refresh(self) -> None:
         prev_id = self._selected_node_id
         self._nodes = list_nodes(self._get_conn())
-        self._nodes_list.clear()
+        self.ui.nodesList.clear()
         restore_idx = 0
         for idx, n in enumerate(self._nodes):
-            self._nodes_list.addItem(f"{n['display_name']}  [{n['connector_type']} / {n['node_class']}]")
+            self.ui.nodesList.addItem(
+                f"{n['display_name']}  [{n['connector_type']} / {n['node_class']}]"
+            )
             if n["node_id"] == prev_id:
                 restore_idx = idx
         if self._nodes:
-            self._nodes_list.setCurrentRow(restore_idx)
+            self.ui.nodesList.setCurrentRow(restore_idx)
         else:
             self._selected_node_id = None
-            self._roots_list.clear()
+            self.ui.rootsList.clear()
 
     def _on_node_selected(self, row: int) -> None:
         if not (0 <= row < len(self._nodes)):
             self._selected_node_id = None
-            self._roots_list.clear()
+            self.ui.rootsList.clear()
             return
         n = self._nodes[row]
         self._selected_node_id = n["node_id"]
-        self._roots_list.clear()
-        for r in list_scan_roots(self._get_conn(), node_id=n["node_id"]):
+        ctype = n["connector_type"]
+        if ctype == "LOCAL_FS":
+            self.ui.browseBtn.setEnabled(True)
+            self.ui.browseBtn.setText("Browse Folder...")
+            self.ui.rootPathEdit.setPlaceholderText("Local folder path (e.g. D:\\Photos)")
+        elif ctype == "ANDROID_ADB":
+            self.ui.browseBtn.setEnabled(True)
+            self.ui.browseBtn.setText("Browse Phone...")
+            self.ui.rootPathEdit.setPlaceholderText("Android path (e.g. /sdcard/DCIM or /storage/emulated/0/Download)")
+        elif ctype == "GDRIVE":
+            self.ui.browseBtn.setEnabled(False)
+            self.ui.browseBtn.setText("Cloud Only")
+            self.ui.rootPathEdit.setPlaceholderText("Google Drive root ('My Drive' — local folders belong on LOCAL_FS)")
+        elif ctype == "GPHOTOS_TAKEOUT":
+            self.ui.browseBtn.setEnabled(False)
+            self.ui.browseBtn.setText("File ID Only")
+            self.ui.rootPathEdit.setPlaceholderText("Paste Takeout ZIP Google Drive fileId")
+        else:  # LAN_AGENT
+            self.ui.browseBtn.setEnabled(False)
+            self.ui.browseBtn.setText("Remote Path")
+            self.ui.rootPathEdit.setPlaceholderText("Remote PC folder path (e.g. D:\\Archive)")
+
+        self.ui.rootsList.clear()
+        conn = self._get_conn()
+        for r in list_scan_roots(conn, node_id=n["node_id"]):
             flag = "ENABLED" if r["is_enabled"] else "DISABLED"
-            item = QListWidgetItem(f"[{flag}] {r['root_path']}  (vol: {r['volume_id'] or 'unbound'})")
+            overlaps = find_overlapping_roots_for_node(
+                conn,
+                n["node_id"],
+                r["root_path"],
+                volume_id=r.get("volume_id"),
+                scope_rel_dir=r.get("scope_rel_dir") or "",
+                exclude_root_id=r["root_id"],
+            )
+            badges: list[str] = []
+            for ov in overlaps:
+                if ov["overlap_type"] == "PARENT_OF":
+                    badges.append(f"SUB-SCOPE of {ov['root_path']}")
+                elif ov["overlap_type"] == "CHILD_OF":
+                    badges.append(f"CONTAINS {ov['root_path']}")
+                else:
+                    badges.append(f"OVERLAPS {ov['root_path']}")
+            badge_str = f"  [{' | '.join(badges)}]" if badges else ""
+            item = QListWidgetItem(
+                f"[{flag}] {r['root_path']}  (vol: {r['volume_id'] or 'unbound'}){badge_str}"
+            )
             item.setData(256, r)
-            self._roots_list.addItem(item)
+            self.ui.rootsList.addItem(item)
         cfg = json.loads(n["config_json"]) if n.get("config_json") else {}
-        self._excl_edit.setText(", ".join(cfg.get("exclude_exts") or []))
+        self.ui.exclEdit.setText(", ".join(cfg.get("exclude_exts") or []))
 
     def _add_node(self) -> None:
         dlg = AddNodeDialog(self)
@@ -419,12 +411,11 @@ class SettingsView(QWidget):
             connector,
             config_json=cfg_json,
         )
-        # Auto-add "My Drive" root for Google Drive nodes so Sync works right away
         if connector == "GDRIVE":
             create_scan_root(self._get_conn(), node["node_id"], "My Drive")
         self._selected_node_id = node["node_id"]
         self.refresh()
-        self._status.setText(f"Added node '{name}'.")
+        self.ui.statusLabel.setText(f"Added node '{name}'.")
         self.dataChanged.emit()
 
     def _delete_node(self) -> None:
@@ -438,7 +429,7 @@ class SettingsView(QWidget):
             delete_node(conn, nid)
             self._selected_node_id = None
             self.refresh()
-            self._status.setText("Node removed.")
+            self.ui.statusLabel.setText("Node removed.")
             self.dataChanged.emit()
             return
         if _confirm_dialog(
@@ -448,67 +439,88 @@ class SettingsView(QWidget):
             "Remove those database records in the background and delete the node?\n"
             "(Your actual files on disk are NEVER touched.)",
         ):
-            self._status.setText(f"Removing node ({insts:,} records) in background...")
+            self.ui.statusLabel.setText(f"Removing node ({insts:,} records) in background...")
             self._selected_node_id = None
             self.purgeNodeRequested.emit(nid)
 
     def _browse_root(self) -> None:
-        row = self._nodes_list.currentRow()
-        if 0 <= row < len(self._nodes) and self._nodes[row]["connector_type"] == "ANDROID_ADB":
-            node = self._nodes[row]
+        row = self.ui.nodesList.currentRow()
+        if not (0 <= row < len(self._nodes)):
+            return
+        node = self._nodes[row]
+        ctype = node["connector_type"]
+        if ctype == "ANDROID_ADB":
             cfg = json.loads(node["config_json"]) if node.get("config_json") else {}
             connector = AndroidAdbConnector(node, [], config=cfg)
             dlg = AdbFolderDialog(connector, start_path="/sdcard", parent=self)
             if dlg.exec() == QDialog.DialogCode.Accepted:
-                self._root_path_edit.setText(dlg.selected_path)
+                self.ui.rootPathEdit.setText(dlg.selected_path)
             return
-        folder = QFileDialog.getExistingDirectory(self, "Choose Folder to Scan")
-        if folder:
-            self._root_path_edit.setText(folder)
+        if ctype == "LOCAL_FS":
+            folder = QFileDialog.getExistingDirectory(self, "Choose Local Folder to Scan")
+            if folder:
+                self.ui.rootPathEdit.setText(folder)
+            return
+        _show_warning(
+            self,
+            "Browse Not Available",
+            f"Local folder browsing is disabled for {ctype} nodes.\n"
+            "Add local PC folders to a LOCAL_FS node instead.",
+        )
 
     def _add_root(self) -> None:
         if not self._selected_node_id:
             return
-        path = self._root_path_edit.text().strip()
+        row = self.ui.nodesList.currentRow()
+        if not (0 <= row < len(self._nodes)):
+            return
+        ctype = self._nodes[row]["connector_type"]
+        path = self.ui.rootPathEdit.text().strip()
         if not path:
             return
+        err = validate_root_for_connector(ctype, path)
+        if err is not None:
+            _show_warning(self, f"Invalid Root for {ctype}", err)
+            return
         conn = self._get_conn()
-        # Warn if new local/ADB root overlaps an existing root on the same node
-        norm_new = path.replace("\\", "/").rstrip("/").lower()
-        for existing in list_scan_roots(conn, node_id=self._selected_node_id):
-            norm_ex = existing["root_path"].replace("\\", "/").rstrip("/").lower()
-            if norm_new == norm_ex:
-                _show_warning(self, "Duplicate Root", f"Root '{path}' is already registered on this node.")
+        overlaps = find_overlapping_roots_for_node(conn, self._selected_node_id, path)
+        for ov in overlaps:
+            if ov["overlap_type"] == "EXACT":
+                _show_warning(
+                    self, "Duplicate Root", f"Root '{path}' is already registered on this node."
+                )
                 return
-            if norm_new.startswith(norm_ex + "/") or norm_ex.startswith(norm_new + "/"):
-                if not _confirm_dialog(
-                    self,
-                    "Overlapping Scan Root",
-                    f"'{path}' overlaps with existing root '{existing['root_path']}'.\n\n"
-                    "Scanning both roots will index the same files twice as fake duplicates.\n\n"
-                    "Add it anyway?",
-                ):
-                    return
+        if overlaps:
+            ov_list = ", ".join(f"'{o['root_path']}'" for o in overlaps)
+            if not _confirm_dialog(
+                self,
+                "Overlapping Scan Root",
+                f"'{path}' overlaps with existing root(s): {ov_list}.\n\n"
+                "Atlas v3.5 merges overlapping volume-relative paths without fake duplicates, "
+                "and badges sub-scopes automatically.\n\n"
+                "Add it anyway?",
+            ):
+                return
         try:
             create_scan_root(conn, self._selected_node_id, path)
-            self._root_path_edit.clear()
-            self._on_node_selected(self._nodes_list.currentRow())
-            self._status.setText(f"Added scan root: {path}")
+            self.ui.rootPathEdit.clear()
+            self._on_node_selected(self.ui.nodesList.currentRow())
+            self.ui.statusLabel.setText(f"Added scan root: {path}")
             self.dataChanged.emit()
         except Exception as exc:
             _show_warning(self, "Cannot Add Root", str(exc))
 
     def _toggle_root(self) -> None:
-        item = self._roots_list.currentItem()
+        item = self.ui.rootsList.currentItem()
         if item is None:
             return
         r = item.data(256)
         update_scan_root(self._get_conn(), r["root_id"], is_enabled=0 if r["is_enabled"] else 1)
-        self._on_node_selected(self._nodes_list.currentRow())
+        self._on_node_selected(self.ui.nodesList.currentRow())
         self.dataChanged.emit()
 
     def _remove_root(self) -> None:
-        item = self._roots_list.currentItem()
+        item = self.ui.rootsList.currentItem()
         if item is None:
             return
         r = item.data(256)
@@ -516,8 +528,8 @@ class SettingsView(QWidget):
         insts = int(conn.execute("SELECT COUNT(*) FROM instances WHERE root_id = ?", (r["root_id"],)).fetchone()[0])
         if insts == 0:
             delete_scan_root(conn, r["root_id"])
-            self._on_node_selected(self._nodes_list.currentRow())
-            self._status.setText(f"Removed scan root: {r['root_path']}")
+            self._on_node_selected(self.ui.nodesList.currentRow())
+            self.ui.statusLabel.setText(f"Removed scan root: {r['root_path']}")
             self.dataChanged.emit()
             return
         if _confirm_dialog(
@@ -527,43 +539,54 @@ class SettingsView(QWidget):
             "Remove those database records in the background and delete the root?\n"
             "(Your actual files on disk are NEVER touched.)",
         ):
-            self._status.setText(f"Removing root ({insts:,} records) in background...")
+            self.ui.statusLabel.setText(f"Removing root ({insts:,} records) in background...")
             self.purgeRootRequested.emit(r["root_id"], r["root_path"])
 
     def _sync_selected(self) -> None:
         if not self._selected_node_id:
-            self._status.setText("Select a node first.")
+            self.ui.statusLabel.setText("Select a node first.")
             return
-        self._status.setText("Sync started in background — check top status chip...")
+        self.ui.statusLabel.setText("Full node sync started in background...")
         self.syncNodeRequested.emit(self._selected_node_id)
+
+    def _sync_selected_root(self) -> None:
+        if not self._selected_node_id:
+            self.ui.statusLabel.setText("Select a node first.")
+            return
+        item = self.ui.rootsList.currentItem()
+        if item is None:
+            self.ui.statusLabel.setText("Select a scan root first.")
+            return
+        r = item.data(256)
+        self.ui.statusLabel.setText(f"Targeted sync started for root '{r['root_path']}'...")
+        self.syncRootRequested.emit(self._selected_node_id, r["root_id"])
 
     def _import_snapshot(self) -> None:
         if not self._selected_node_id:
-            self._status.setText("Select a node first before importing a snapshot.")
+            self.ui.statusLabel.setText("Select a node first before importing a snapshot.")
             return
         snap_file, _ = QFileDialog.getOpenFileName(
             self, "Import Snapshot", "", "Atlas Snapshots (*.jsonl.gz);;All Files (*)"
         )
         if not snap_file:
             return
-        self._status.setText(f"Importing {Path(snap_file).name}...")
+        self.ui.statusLabel.setText(f"Importing {Path(snap_file).name}...")
         self.importSnapshotRequested.emit(self._selected_node_id, snap_file)
 
     def _save_exclusions(self) -> None:
-        row = self._nodes_list.currentRow()
+        row = self.ui.nodesList.currentRow()
         if not (0 <= row < len(self._nodes)):
             return
         n = self._nodes[row]
         cfg = json.loads(n["config_json"]) if n.get("config_json") else {}
-        exts = [x.strip().lower() for x in self._excl_edit.text().split(",") if x.strip()]
+        exts = [x.strip().lower() for x in self.ui.exclEdit.text().split(",") if x.strip()]
         cfg["exclude_exts"] = exts
         update_node(self._get_conn(), n["node_id"], config_json=json.dumps(cfg))
         self._nodes[row]["config_json"] = json.dumps(cfg)
-        self._status.setText("Saved exclusion patterns.")
+        self.ui.statusLabel.setText("Saved exclusion patterns.")
 
     def _toggle_theme(self) -> None:
-        win = self.window()
-        apply_atlas_theme(win, dark=not isDarkTheme())
+        apply_atlas_theme(self.window(), dark=not isDarkTheme())
 
     def _backup_db(self) -> None:
         dest, _ = QFileDialog.getSaveFileName(
@@ -572,4 +595,4 @@ class SettingsView(QWidget):
         if not dest:
             return
         out = backup_database(self._db_path, dest)
-        self._status.setText(f"Backup saved to {out}")
+        self.ui.statusLabel.setText(f"Backup saved to {out}")

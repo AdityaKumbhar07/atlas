@@ -37,6 +37,19 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <wincrypt.h>
+#ifndef FILE_ATTRIBUTE_OFFLINE
+#define FILE_ATTRIBUTE_OFFLINE 0x00001000
+#endif
+#ifndef FILE_ATTRIBUTE_RECALL_ON_OPEN
+#define FILE_ATTRIBUTE_RECALL_ON_OPEN 0x00040000
+#endif
+#ifndef FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+#define FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS 0x00400000
+#endif
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace atlas::common {
@@ -56,6 +69,20 @@ inline std::string to_lower_ascii(std::string s) {
             ch = static_cast<char>(ch - 'A' + 'a');
         }
     }
+    return s;
+}
+
+inline bool ends_with_ascii(const std::string& s, const std::string& suffix) {
+    return s.size() >= suffix.size() &&
+           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+inline std::string normalize_posix_rel_path(std::string s) {
+    for (char& ch : s) {
+        if (ch == '\\') ch = '/';
+    }
+    while (!s.empty() && s.front() == '/') s.erase(s.begin());
+    while (!s.empty() && s.back() == '/') s.pop_back();
     return s;
 }
 
@@ -382,10 +409,17 @@ struct ExclusionFilter {
     std::vector<std::string> extra_files_lower;
     std::vector<std::string> extra_exts_lower;
 
-    bool is_excluded_dir(const std::string& name_utf8) const {
+    bool is_excluded_dir(const std::string& name_utf8, const std::string& parent_dir_utf8 = "") const {
         std::string lower = to_lower_ascii(name_utf8);
         if (lower == ".git" || lower == "node_modules" || lower == "$recycle.bin") {
             return true;
+        }
+        // Default-exclude DCIM/.thumbnails anywhere in the tree
+        if (lower == ".thumbnails") {
+            std::string parent_norm = normalize_posix_rel_path(to_lower_ascii(parent_dir_utf8));
+            if (parent_norm == "dcim" || ends_with_ascii(parent_norm, "/dcim")) {
+                return true;
+            }
         }
         for (const auto& d : extra_dirs_lower) {
             if (lower == d) return true;
@@ -396,6 +430,7 @@ struct ExclusionFilter {
     bool is_excluded_file(const std::string& name_utf8) const {
         std::string lower = to_lower_ascii(name_utf8);
         if (lower == "thumbs.db") return true;
+        if (lower.rfind(".thumbdata", 0) == 0) return true;
         if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".tmp") == 0) {
             return true;
         }
@@ -456,10 +491,13 @@ struct RootConfig {
     std::string root_id;
     std::string path;
     std::string volume_id;
+    std::string volume_fingerprint;
+    std::string scope_rel_dir;
 };
 
 struct ProfileConfig {
     std::string node_id;
+    std::string origin_id;
     std::string cache_path;
     std::vector<RootConfig> roots;
     ExclusionFilter exclusions;
@@ -476,6 +514,7 @@ inline bool load_profile_config(
 
     out = ProfileConfig{};
     out.node_id = root.get_str("node_id");
+    out.origin_id = root.get_str("origin_id");
     out.cache_path = root.get_str("cache_path");
 
     const JsonValue* roots_arr = root.get("roots");
@@ -489,6 +528,8 @@ inline bool load_profile_config(
         rc.root_id = item.get_str("root_id");
         rc.path = item.get_str("path");
         rc.volume_id = item.get_str("volume_id");
+        rc.volume_fingerprint = item.get_str("volume_fingerprint");
+        rc.scope_rel_dir = normalize_posix_rel_path(item.get_str("scope_rel_dir"));
         if (!rc.root_id.empty() && !rc.path.empty()) {
             out.roots.push_back(std::move(rc));
         }
@@ -705,6 +746,10 @@ struct RootCheckReport {
     std::string root_id;
     std::string path;
     std::string volume_id;
+    std::string volume_fingerprint;
+    std::string mount_point;
+    std::string scope_rel_dir;
+    bool case_sensitive = false;
     bool reachable = false;
     std::uint64_t free_bytes = 0;
     std::uint64_t total_bytes = 0;
@@ -752,18 +797,37 @@ public:
         return gz_ != nullptr;
     }
 
-    bool write_header(const std::string& node_id, const std::vector<RootCheckReport>& roots) {
+    bool write_header(
+        const std::string& node_id,
+        const std::vector<RootCheckReport>& roots,
+        const std::string& origin_id = "",
+        const std::string& snapshot_uuid = "",
+        const std::string& snapshot_utc = "") {
         std::ostringstream hdr;
         hdr << "{\"type\":\"header\""
             << ",\"schema_version\":" << kSchemaVersion
-            << ",\"node_id\":\"" << json_escape(node_id) << "\""
-            << ",\"roots_checked\":[";
+            << ",\"node_id\":\"" << json_escape(node_id) << "\"";
+        if (!origin_id.empty()) {
+            hdr << ",\"origin_id\":\"" << json_escape(origin_id) << "\"";
+        }
+        if (!snapshot_uuid.empty()) {
+            hdr << ",\"snapshot_uuid\":\"" << json_escape(snapshot_uuid) << "\"";
+        }
+        if (!snapshot_utc.empty()) {
+            hdr << ",\"snapshot_utc\":\"" << json_escape(snapshot_utc) << "\"";
+        }
+        hdr << ",\"roots_checked\":[";
         for (std::size_t i = 0; i < roots.size(); ++i) {
             if (i > 0) hdr << ",";
             const auto& r = roots[i];
+            const std::string& fp = r.volume_fingerprint.empty() ? r.volume_id : r.volume_fingerprint;
             hdr << "{\"root_id\":\"" << json_escape(r.root_id) << "\""
                 << ",\"path\":\"" << json_escape(r.path) << "\""
                 << ",\"volume_id\":\"" << json_escape(r.volume_id) << "\""
+                << ",\"volume_fingerprint\":\"" << json_escape(fp) << "\""
+                << ",\"mount_point\":\"" << json_escape(r.mount_point) << "\""
+                << ",\"scope_rel_dir\":\"" << json_escape(r.scope_rel_dir) << "\""
+                << ",\"case_sensitive\":" << (r.case_sensitive ? "true" : "false")
                 << ",\"reachable\":" << (r.reachable ? "true" : "false")
                 << ",\"free_bytes\":" << r.free_bytes
                 << "}";
@@ -838,5 +902,128 @@ inline bool read_text_file_utf8(const std::string& path_utf8, std::string& out) 
     std::fclose(fp);
     return true;
 }
+
+inline std::string make_volume_fingerprint(
+    const std::string& volume_uuid, const std::string& partition_serial) {
+    if (!volume_uuid.empty() && !partition_serial.empty()) {
+        return volume_uuid + ":" + partition_serial;
+    }
+    if (!volume_uuid.empty()) return volume_uuid;
+    return partition_serial;
+}
+
+inline std::string read_atlas_volume_uuid(const std::string& dir_utf8) {
+    if (dir_utf8.empty()) return "";
+    std::string sep = "/";
+#ifdef _WIN32
+    sep = (dir_utf8.find('\\') != std::string::npos) ? "\\" : "/";
+#endif
+    std::string marker = dir_utf8;
+    if (marker.back() != '/' && marker.back() != '\\') marker += sep;
+    marker += ".atlas_volume.json";
+
+    std::string text;
+    if (!read_text_file_utf8(marker, text)) return "";
+    JsonValue val;
+    std::string err;
+    if (!parse_json(text, val, err) || val.type != JsonValue::Type::Object) return "";
+    std::string u = val.get_str("volume_uuid");
+    if (u.empty()) u = val.get_str("uuid");
+    return u;
+}
+
+inline std::string generate_uuid_v4_common() {
+    std::array<std::uint8_t, 16> bytes{};
+    bool ok = false;
+#ifdef _WIN32
+    HCRYPTPROV prov = 0;
+    if (CryptAcquireContextW(&prov, nullptr, nullptr, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT | CRYPT_SILENT)) {
+        ok = (CryptGenRandom(prov, static_cast<DWORD>(bytes.size()), bytes.data()) != 0);
+        CryptReleaseContext(prov, 0);
+    }
+    if (!ok) {
+        std::uint64_t seed = static_cast<std::uint64_t>(GetTickCount64());
+        seed ^= static_cast<std::uint64_t>(GetCurrentProcessId()) << 32;
+        LARGE_INTEGER qpc{};
+        QueryPerformanceCounter(&qpc);
+        seed ^= static_cast<std::uint64_t>(qpc.QuadPart);
+        for (std::size_t i = 0; i < bytes.size(); ++i) {
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            bytes[i] = static_cast<std::uint8_t>(seed >> 56);
+        }
+    }
+#else
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        std::size_t got = 0;
+        while (got < bytes.size()) {
+            ssize_t n = read(fd, bytes.data() + got, bytes.size() - got);
+            if (n <= 0) break;
+            got += static_cast<std::size_t>(n);
+        }
+        close(fd);
+        ok = (got == bytes.size());
+    }
+    if (!ok) {
+        std::uint64_t seed = static_cast<std::uint64_t>(getpid()) << 32;
+        seed ^= static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&bytes));
+        for (std::size_t i = 0; i < bytes.size(); ++i) {
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            bytes[i] = static_cast<std::uint8_t>(seed >> 56);
+        }
+    }
+#endif
+    bytes[6] = static_cast<std::uint8_t>((bytes[6] & 0x0Fu) | 0x40u);
+    bytes[8] = static_cast<std::uint8_t>((bytes[8] & 0x3Fu) | 0x80u);
+    char buf[40];
+    std::snprintf(
+        buf, sizeof(buf),
+        "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]);
+    return std::string(buf);
+}
+
+#ifdef _WIN32
+inline constexpr DWORD kCloudStubAttributes =
+    FILE_ATTRIBUTE_OFFLINE |
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS |
+    FILE_ATTRIBUTE_RECALL_ON_OPEN;
+
+inline std::string get_windows_machine_guid() {
+    HKEY hkey = nullptr;
+    REGSAM flags = KEY_READ;
+#ifdef KEY_WOW64_64KEY
+    flags |= KEY_WOW64_64KEY;
+#endif
+    if (RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            L"SOFTWARE\\Microsoft\\Cryptography",
+            0,
+            flags,
+            &hkey) != ERROR_SUCCESS) {
+        return "";
+    }
+    wchar_t buf[256]{};
+    DWORD buf_bytes = sizeof(buf);
+    DWORD type = 0;
+    LONG rc = RegQueryValueExW(
+        hkey, L"MachineGuid", nullptr, &type, reinterpret_cast<LPBYTE>(buf), &buf_bytes);
+    RegCloseKey(hkey);
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) {
+        return "";
+    }
+    std::size_t wlen = (buf_bytes / sizeof(wchar_t));
+    while (wlen > 0 && buf[wlen - 1] == L'\0') --wlen;
+    if (wlen == 0) return "";
+    int needed = WideCharToMultiByte(
+        CP_UTF8, 0, buf, static_cast<int>(wlen), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return "";
+    std::string out(static_cast<std::size_t>(needed), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, 0, buf, static_cast<int>(wlen), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+#endif
 
 }  // namespace atlas::common

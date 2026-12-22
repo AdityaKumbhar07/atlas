@@ -105,21 +105,29 @@ class LanAgentConnector(BaseConnector):
             if owns:
                 client.close()
 
-    def scan_to_snapshot(self, out_path: str | Path) -> Path:
+    def scan_to_snapshot(
+        self,
+        out_path: str | Path,
+        *,
+        target_root_id: str | None = None,
+    ) -> Path:
         if not self.base_url:
             raise RuntimeError(
                 f"Node {self.display_name!r} has no LAN base_url configured; "
                 "use import_offline_snapshot() instead."
             )
+        if target_root_id is not None:
+            self.select_enabled_roots(target_root_id)
         dest = Path(out_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
         part = dest.with_suffix(dest.suffix + ".part")
 
         client, owns = self._open_client(timeout=60.0)
         try:
-            start = client.post(
-                f"{self.base_url}/scan/start", headers=self._headers()
-            )
+            start_kwargs: dict[str, Any] = {"headers": self._headers()}
+            if target_root_id is not None:
+                start_kwargs["params"] = {"root_id": target_root_id}
+            start = client.post(f"{self.base_url}/scan/start", **start_kwargs)
             if start.status_code not in (200, 202, 409):
                 start.raise_for_status()
 

@@ -21,6 +21,7 @@ from master_py.db import (
     create_node,
     create_scan_root,
     create_scan_run,
+    create_storage_volume,
     get_blob,
     init_db,
     list_similarity_pairs,
@@ -35,8 +36,17 @@ from master_py.similarity import (
 
 
 def _draw_document_image(path: Path, size: tuple[int, int] = (400, 560)) -> Path:
+    import random
+
+    rng = random.Random(7)
     img = Image.new("RGB", size, color=(255, 255, 255))
     draw = ImageDraw.Draw(img)
+    # Realistic scan grain so PNG/JPEG outputs exceed the 10 KB icon guard
+    for _ in range(2500):
+        x = rng.randint(0, size[0] - 1)
+        y = rng.randint(0, size[1] - 1)
+        c = rng.randint(210, 252)
+        img.putpixel((x, y), (c, c, c))
     # Distinct structured layout (header band, geometric emblem, horizontal lines)
     draw.rectangle([20, 20, size[0] - 20, 90], fill=(20, 60, 140))
     draw.ellipse([35, 115, 125, 205], fill=(200, 50, 50))
@@ -78,7 +88,7 @@ def _register_local_file(
     data = file_path.read_bytes()
     sha = hashlib.sha256(data).hexdigest()
     blob = create_blob(
-        conn, "BINARY", len(data), 1, sha256=sha
+        conn, "BINARY", len(data), sha256=sha
     )
     rel = file_path.relative_to(root_dir)
     parent = rel.parent.as_posix()
@@ -113,7 +123,7 @@ def test_thumbs_level2_visual_match_and_different_suppression(tmp_path: Path) ->
     img_orig = _draw_document_image(root_dir / "scan.png", size=(400, 560))
     img_small = root_dir / "scan_compressed.jpg"
     with Image.open(img_orig) as im:
-        im.resize((200, 280), Image.Resampling.LANCZOS).save(img_small, format="JPEG", quality=55)
+        im.resize((200, 280), Image.Resampling.LANCZOS).save(img_small, format="JPEG", quality=85)
     pdf_copy = _save_image_as_pdf(img_orig, root_dir / "scan.pdf")
 
     pdf_t1 = _save_text_pdf(root_dir / "invoice_a.pdf", "Invoice 9901\nIssued 2026-01-10\nAmount 420")
@@ -122,7 +132,8 @@ def test_thumbs_level2_visual_match_and_different_suppression(tmp_path: Path) ->
     conn = init_db(tmp_path / "sim.db")
     try:
         node = create_node(conn, "Local Node", "CONTROLLABLE", "LOCAL_FS")
-        root = create_scan_root(conn, node["node_id"], str(root_dir))
+        vol = create_storage_volume(conn, "FP-SIM", volume_id="VOL-SIM", last_host_node_id=node["node_id"])
+        root = create_scan_root(conn, node["node_id"], str(root_dir), volume_id=vol["volume_id"])
         run = create_scan_run(conn, node["node_id"], status="COMPLETED")
 
         b_png = _register_local_file(conn, node["node_id"], root["root_id"], run["run_id"], img_orig, root_dir)

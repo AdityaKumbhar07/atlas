@@ -92,6 +92,72 @@ DARK_QSS = """
     color: #EAEAEA;
     selection-background-color: #2D6CDF;
 }
+#contentHost QCheckBox {
+    color: #EAEAEA;
+    spacing: 7px;
+    padding: 2px 0px;
+}
+#contentHost QCheckBox::indicator {
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    border: 1.5px solid #6E6E6E;
+    background-color: #2A2A2A;
+}
+#contentHost QCheckBox::indicator:hover {
+    border-color: #4C8BF5;
+}
+#contentHost QCheckBox::indicator:checked {
+    background-color: #2D6CDF;
+    border-color: #4C8BF5;
+}
+#contentHost QCheckBox::indicator:disabled {
+    border-color: #3E3E3E;
+    background-color: #222222;
+}
+#contentHost QCheckBox:disabled {
+    color: #666666;
+}
+#contentHost QToolButton {
+    color: #EAEAEA;
+    background: transparent;
+}
+#contentHost QScrollArea#activePillsScroll,
+#contentHost QWidget#activePillsHost {
+    background: transparent;
+    border: none;
+}
+#contentHost QScrollBar:vertical {
+    background: transparent;
+    width: 8px;
+    margin: 2px;
+}
+#contentHost QScrollBar::handle:vertical {
+    background: #4A4A4A;
+    border-radius: 4px;
+    min-height: 24px;
+}
+#contentHost QScrollBar::handle:vertical:hover {
+    background: #666666;
+}
+#contentHost QScrollBar::add-line:vertical,
+#contentHost QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+#contentHost QScrollBar:horizontal {
+    background: transparent;
+    height: 8px;
+    margin: 2px;
+}
+#contentHost QScrollBar::handle:horizontal {
+    background: #4A4A4A;
+    border-radius: 4px;
+    min-width: 24px;
+}
+#contentHost QScrollBar::add-line:horizontal,
+#contentHost QScrollBar::sub-line:horizontal {
+    width: 0px;
+}
 """
 
 LIGHT_QSS = """
@@ -167,6 +233,55 @@ LIGHT_QSS = """
     background-color: #E0E0E0;
     width: 3px;
     height: 3px;
+}
+#contentHost QCheckBox {
+    color: #1A1A1A;
+    spacing: 7px;
+    padding: 2px 0px;
+}
+#contentHost QCheckBox::indicator {
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    border: 1.5px solid #888888;
+    background-color: #FFFFFF;
+}
+#contentHost QCheckBox::indicator:hover {
+    border-color: #2D6CDF;
+}
+#contentHost QCheckBox::indicator:checked {
+    background-color: #2D6CDF;
+    border-color: #2D6CDF;
+}
+#contentHost QCheckBox::indicator:disabled {
+    border-color: #D0D0D0;
+    background-color: #F0F0F0;
+}
+#contentHost QCheckBox:disabled {
+    color: #9A9A9A;
+}
+#contentHost QToolButton {
+    color: #1A1A1A;
+    background: transparent;
+}
+#contentHost QScrollArea#activePillsScroll,
+#contentHost QWidget#activePillsHost {
+    background: transparent;
+    border: none;
+}
+#contentHost QScrollBar:vertical {
+    background: transparent;
+    width: 8px;
+    margin: 2px;
+}
+#contentHost QScrollBar::handle:vertical {
+    background: #C4C4C4;
+    border-radius: 4px;
+    min-height: 24px;
+}
+#contentHost QScrollBar::add-line:vertical,
+#contentHost QScrollBar::sub-line:vertical {
+    height: 0px;
 }
 """
 

@@ -7,9 +7,12 @@ import sqlite3
 from typing import Any
 
 from master_py.connectors.android_adb import AndroidAdbConnector
-from master_py.connectors.base import BaseConnector
+from master_py.connectors.base import BaseConnector, validate_root_for_connector
 from master_py.connectors.gdrive import GDriveConnector
-from master_py.connectors.gphotos_takeout import GPhotosTakeoutConnector
+from master_py.connectors.gphotos_takeout import (
+    GPhotosTakeoutConnector,
+    get_indexed_takeout_years,
+)
 from master_py.connectors.lan_agent import LanAgentConnector
 from master_py.connectors.local_fs import LocalFsConnector
 from master_py.db.repository import list_scan_roots, update_scan_root
@@ -40,7 +43,10 @@ def build_connector(
             ),
         )
     if ctype == "GPHOTOS_TAKEOUT":
-        return GPhotosTakeoutConnector(node, roots, config=cfg)
+        prev_years = get_indexed_takeout_years(conn, node["node_id"])
+        return GPhotosTakeoutConnector(
+            node, roots, config=cfg, previous_years=prev_years
+        )
     raise ValueError(f"Unsupported connector_type: {ctype!r}")
 
 
@@ -52,4 +58,5 @@ __all__ = [
     "LanAgentConnector",
     "LocalFsConnector",
     "build_connector",
+    "validate_root_for_connector",
 ]

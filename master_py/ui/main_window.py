@@ -12,7 +12,15 @@ from qfluentwidgets import FluentIcon as FIF
 from qfluentwidgets import FluentWindow
 
 from master_py.connectors import build_connector
-from master_py.db import DEFAULT_DB_PATH, create_scan_root, get_connection, init_db, list_nodes, list_scan_roots
+from master_py.db import (
+    DEFAULT_DB_PATH,
+    create_scan_root,
+    get_connection,
+    get_or_create_storage_volume,
+    init_db,
+    list_nodes,
+    list_scan_roots,
+)
 from master_py.engine import ingest_snapshot, stream_snapshot
 from master_py.ui.explorer_view import ExplorerView
 from master_py.ui.history_view import HistoryView
@@ -41,7 +49,8 @@ class AtlasMainWindow(FluentWindow):
         self.syncProgress.connect(self._on_sync_progress)
 
         self.setWindowTitle("Project Atlas")
-        self.resize(1320, 820)
+        self.resize(1360, 820)
+        self.setMinimumSize(1024, 640)
 
         # Persistent Top Readiness Strip stacked cleanly ABOVE stackedWidget.
         # (FluentWindow.widgetLayout is a QHBoxLayout holding stackedWidget.)
@@ -59,15 +68,20 @@ class AtlasMainWindow(FluentWindow):
         content_layout.setSpacing(0)
         content_layout.addWidget(self._readiness)
         content_layout.addWidget(self.stackedWidget, 1)
+        content_layout.setStretch(0, 0)
+        content_layout.setStretch(1, 1)
         self.widgetLayout.addWidget(self._content_host, 1)
 
         # Create views
-        self._explorer = ExplorerView(self.get_conn, self)
+        self._explorer = ExplorerView(self.get_conn, self, db_path=self._db_path)
+        self._explorer.syncNodeRequested.connect(self.sync_node)
+        self._explorer.syncRootRequested.connect(self.sync_root)
         self._similarity = SimilarityView(self._db_path, self.get_conn, self)
         self._history = HistoryView(self.get_conn, self)
         self._settings = SettingsView(self._db_path, self.get_conn, self)
         self._settings.dataChanged.connect(self._on_data_changed)
         self._settings.syncNodeRequested.connect(self.sync_node)
+        self._settings.syncRootRequested.connect(self.sync_root)
         self._settings.importSnapshotRequested.connect(self.import_snapshot)
         self._settings.purgeNodeRequested.connect(self.purge_node_async)
         self._settings.purgeRootRequested.connect(self.purge_root_async)
@@ -148,12 +162,19 @@ class AtlasMainWindow(FluentWindow):
             self._track_worker(worker)
 
     def sync_node(self, node_id: str) -> None:
+        self._run_sync(node_id, target_root_id=None)
+
+    def sync_root(self, node_id: str, root_id: str) -> None:
+        self._run_sync(node_id, target_root_id=root_id)
+
+    def _run_sync(self, node_id: str, *, target_root_id: str | None = None) -> None:
         if node_id in self._syncing_nodes:
             self._settings._status.setText("This node is already syncing in the background...")
             return
         self._syncing_nodes.add(node_id)
+        label = "syncing root" if target_root_id else "scanning"
         self._readiness.update_node_state(
-            node_id, {"status": "active", "progress_text": "scanning", "message": "Syncing in background..."}
+            node_id, {"status": "active", "progress_text": label, "message": "Syncing in background..."}
         )
         db_path = self._db_path
 
@@ -165,15 +186,17 @@ class AtlasMainWindow(FluentWindow):
                     raise ValueError(f"Node not found: {node_id}")
                 node = matches[0]
                 connector = build_connector(wconn, node)
-                snap_path = DEFAULT_SNAPSHOTS_DIR / f"{node_id}.latest.jsonl.gz"
+                suffix = f".{target_root_id}" if target_root_id else ""
+                snap_path = DEFAULT_SNAPSHOTS_DIR / f"{node_id}{suffix}.latest.jsonl.gz"
                 if hasattr(connector, "scan_to_snapshot"):
                     try:
                         connector.scan_to_snapshot(
                             snap_path,
+                            target_root_id=target_root_id,
                             progress_cb=lambda msg, nid=node_id: self.syncProgress.emit(nid, msg),
                         )
                     except TypeError:
-                        connector.scan_to_snapshot(snap_path)
+                        connector.scan_to_snapshot(snap_path, target_root_id=target_root_id)
                 self.syncProgress.emit(node_id, "ingesting")
                 res = ingest_snapshot(
                     wconn,
@@ -232,8 +255,23 @@ class AtlasMainWindow(FluentWindow):
                     if matched is None and hr_path:
                         matched = by_path.get(hr_path.lower())
                     if matched is None and hr_path:
+                        hr_fp = str(hr.get("volume_fingerprint") or hr.get("volume_id") or "").strip()
+                        vol_id: str | None = None
+                        if hr_fp:
+                            vol = get_or_create_storage_volume(
+                                wconn,
+                                hr_fp,
+                                volume_id=str(hr.get("volume_id") or hr_fp).strip() or None,
+                                last_host_node_id=node_id,
+                                last_mount_point=hr.get("mount_point") or hr_path,
+                            )
+                            vol_id = vol["volume_id"]
                         matched = create_scan_root(
-                            wconn, node_id, hr_path, volume_id=hr.get("volume_id") or None
+                            wconn,
+                            node_id,
+                            hr_path,
+                            volume_id=vol_id,
+                            scope_rel_dir=str(hr.get("scope_rel_dir") or ""),
                         )
                         existing_roots.append(matched)
                         by_path[hr_path.lower()] = matched

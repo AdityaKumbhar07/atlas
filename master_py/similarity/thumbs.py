@@ -138,9 +138,17 @@ def generate_thumbnail_for_blob(
             continue
         if ext in IMAGE_EXTS:
             out = render_image_thumbnail(src, dst, max_size=max_size)
+            w: int | None = None
+            h: int | None = None
+            try:
+                with Image.open(src) as im:
+                    t = ImageOps.exif_transpose(im)
+                    w, h = int(t.width), int(t.height)
+            except Exception:
+                pass
             conn.execute(
-                "UPDATE blobs SET thumb_path = ? WHERE blob_id = ?",
-                (str(out), blob_id),
+                "UPDATE blobs SET thumb_path = ?, width = COALESCE(width, ?), height = COALESCE(height, ?) WHERE blob_id = ?",
+                (str(out), w, h, blob_id),
             )
             conn.commit()
             return out
@@ -202,23 +210,58 @@ def generate_local_thumbnails(
     thumbs_dir: Path = DEFAULT_THUMBS_DIR,
     max_size: tuple[int, int] = DEFAULT_THUMB_SIZE,
     limit: int | None = None,
+    include_project_internals: bool = False,
+    node_ids: set[str] | list[str] | None = None,
+    root_ids: set[str] | list[str] | None = None,
+    families: set[str] | list[str] | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
 ) -> dict[str, int]:
-    """Batch-generate WebP thumbnails for Laptop-accessible Tier 1 blobs."""
-    sql = """
+    """Batch-generate WebP thumbnails for Laptop-accessible image/PDF blobs."""
+    allowed_exts: set[str] = set()
+    if families:
+        fam_set = {str(f) for f in families}
+        if "Images" in fam_set:
+            allowed_exts.update(IMAGE_EXTS)
+        if "Documents" in fam_set:
+            allowed_exts.update(PDF_EXTS)
+    else:
+        allowed_exts = set(IMAGE_EXTS | PDF_EXTS)
+
+    if not allowed_exts:
+        return {"processed": 0, "generated": 0, "errors": 0}
+
+    media_exts = tuple(sorted(allowed_exts))
+    placeholders = ",".join("?" for _ in media_exts)
+    clauses = [
+        "b.kind = 'BINARY'",
+        f"LOWER(COALESCE(i.ext, '')) IN ({placeholders})",
+        "(b.thumb_path IS NULL OR b.thumb_path = '')",
+        "i.state = 'PRESENT'",
+        "i.is_trashed = 0",
+        "n.connector_type = 'LOCAL_FS'",
+    ]
+    params: list[Any] = list(media_exts)
+
+    if not include_project_internals:
+        clauses.append("i.is_project_internal = 0")
+    if node_ids:
+        n_list = sorted(set(node_ids))
+        clauses.append(f"i.node_id IN ({','.join('?' for _ in n_list)})")
+        params.extend(n_list)
+    if root_ids:
+        r_list = sorted(set(root_ids))
+        clauses.append(f"i.root_id IN ({','.join('?' for _ in r_list)})")
+        params.extend(r_list)
+
+    sql = f"""
         SELECT DISTINCT b.blob_id
         FROM blobs b
         JOIN instances i ON i.blob_id = b.blob_id
         JOIN nodes n ON n.node_id = i.node_id
-        WHERE b.kind = 'BINARY'
-          AND b.tier = 1
-          AND (b.thumb_path IS NULL OR b.thumb_path = '')
-          AND i.state = 'PRESENT'
-          AND i.is_trashed = 0
-          AND n.connector_type = 'LOCAL_FS'
+        WHERE {' AND '.join(clauses)}
         ORDER BY b.blob_id
     """
-    rows = conn.execute(sql).fetchall()
+    rows = conn.execute(sql, tuple(params)).fetchall()
     if limit is not None:
         rows = rows[:limit]
 

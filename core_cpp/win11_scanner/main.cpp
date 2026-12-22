@@ -134,6 +134,37 @@ std::string make_parent_dir_posix(const std::wstring& root_ext, const std::wstri
     return wide_to_utf8(rel);
 }
 
+std::wstring parent_dir_w(const std::wstring& p) {
+    if (is_drive_root(p)) return p;
+    std::wstring s = trim_trailing_slash(p);
+    std::size_t pos = s.find_last_of(L'\\');
+    if (pos == std::wstring::npos) return L"";
+    std::wstring parent = s.substr(0, pos);
+    if (parent.size() == 2 && parent[1] == L':') parent.push_back(L'\\');
+    return parent;
+}
+
+bool paths_equal_ci(const std::wstring& a, const std::wstring& b) {
+    std::wstring na = trim_trailing_slash(normalize_sep(a));
+    std::wstring nb = trim_trailing_slash(normalize_sep(b));
+    return _wcsicmp(na.c_str(), nb.c_str()) == 0;
+}
+
+std::pair<std::wstring, std::string> find_atlas_volume_anchor(
+    const std::wstring& plain_root, const std::wstring& vol_root) {
+    std::wstring cur = trim_trailing_slash(normalize_sep(plain_root));
+    std::wstring stop = trim_trailing_slash(normalize_sep(vol_root));
+    for (int depth = 0; depth < 64 && !cur.empty(); ++depth) {
+        std::string uuid = atlas::common::read_atlas_volume_uuid(wide_to_utf8(cur));
+        if (!uuid.empty()) return {cur, uuid};
+        if (paths_equal_ci(cur, stop)) break;
+        std::wstring up = parent_dir_w(cur);
+        if (up.empty() || paths_equal_ci(up, cur)) break;
+        cur = std::move(up);
+    }
+    return {vol_root, ""};
+}
+
 std::int64_t filetime_to_ns(const FILETIME& ft) {
     std::uint64_t ticks = (static_cast<std::uint64_t>(ft.dwHighDateTime) << 32) |
                           static_cast<std::uint64_t>(ft.dwLowDateTime);
@@ -188,6 +219,17 @@ RootCheckReport probe_root(const RootConfig& rc) {
         rep.volume_id = buf;
     }
 
+    auto [anchor_w, vol_uuid] = find_atlas_volume_anchor(plain_root, vol_root);
+    rep.mount_point = wide_to_utf8(anchor_w);
+    rep.volume_fingerprint = atlas::common::make_volume_fingerprint(vol_uuid, rep.volume_id);
+    if (!rc.scope_rel_dir.empty()) {
+        rep.scope_rel_dir = atlas::common::normalize_posix_rel_path(rc.scope_rel_dir);
+    } else {
+        std::wstring anchor_ext = to_extended_path(anchor_w);
+        rep.scope_rel_dir = make_parent_dir_posix(anchor_ext, root_ext);
+    }
+    rep.case_sensitive = false;
+
     ULARGE_INTEGER avail{}, total{}, total_free{};
     if (GetDiskFreeSpaceExW(vol_ext.c_str(), &avail, &total, &total_free)) {
         rep.free_bytes = avail.QuadPart;
@@ -198,8 +240,12 @@ RootCheckReport probe_root(const RootConfig& rc) {
 
 bool hash_file_single_pass(
     const std::wstring& full_ext_path,
+    std::uint64_t expected_size,
+    std::int64_t expected_mtime_ns,
     std::vector<std::uint8_t>& read_buf,
-    atlas::hash::HashResult& out) {
+    atlas::hash::HashResult& out,
+    bool& out_mid_write) {
+    out_mid_write = false;
     HandleGuard file(CreateFileW(
         full_ext_path.c_str(),
         GENERIC_READ,
@@ -209,6 +255,17 @@ bool hash_file_single_pass(
         FILE_FLAG_SEQUENTIAL_SCAN,
         nullptr));
     if (!file.valid()) return false;
+
+    BY_HANDLE_FILE_INFORMATION info_before{};
+    if (!GetFileInformationByHandle(file.handle, &info_before)) return false;
+    const std::uint64_t before_size =
+        (static_cast<std::uint64_t>(info_before.nFileSizeHigh) << 32) |
+        static_cast<std::uint64_t>(info_before.nFileSizeLow);
+    const std::int64_t before_mtime_ns = filetime_to_ns(info_before.ftLastWriteTime);
+    if (before_size != expected_size || before_mtime_ns != expected_mtime_ns) {
+        out_mid_write = true;
+        return false;
+    }
 
     atlas::hash::SinglePassHasher hasher;
     while (true) {
@@ -220,6 +277,17 @@ bool hash_file_single_pass(
         hasher.update(read_buf.data(), bytes_read);
     }
     out = hasher.finalize();
+
+    BY_HANDLE_FILE_INFORMATION info_after{};
+    if (!GetFileInformationByHandle(file.handle, &info_after)) return false;
+    const std::uint64_t after_size =
+        (static_cast<std::uint64_t>(info_after.nFileSizeHigh) << 32) |
+        static_cast<std::uint64_t>(info_after.nFileSizeLow);
+    const std::int64_t after_mtime_ns = filetime_to_ns(info_after.ftLastWriteTime);
+    if (after_size != before_size || after_mtime_ns != before_mtime_ns || out.byte_size != before_size) {
+        out_mid_write = true;
+        return false;
+    }
     return true;
 }
 
@@ -276,7 +344,7 @@ void print_usage() {
 
 int main() {
     auto args = parse_windows_cmdline_w();
-    std::string config_path, root_arg, out_path, node_id_arg, root_id_arg, cache_arg;
+    std::string config_path, root_arg, out_path, node_id_arg, root_id_arg, cache_arg, origin_id_arg;
     unsigned int threads = std::clamp(std::thread::hardware_concurrency(), 2u, 8u);
 
     for (std::size_t i = 1; i < args.size(); ++i) {
@@ -287,6 +355,7 @@ int main() {
         else if (a == L"--out" && i + 1 < args.size()) out_path = wide_to_utf8(args[++i]);
         else if (a == L"--node-id" && i + 1 < args.size()) node_id_arg = wide_to_utf8(args[++i]);
         else if (a == L"--root-id" && i + 1 < args.size()) root_id_arg = wide_to_utf8(args[++i]);
+        else if (a == L"--origin-id" && i + 1 < args.size()) origin_id_arg = wide_to_utf8(args[++i]);
         else if (a == L"--cache" && i + 1 < args.size()) cache_arg = wide_to_utf8(args[++i]);
         else if (a == L"--threads" && i + 1 < args.size()) {
             threads = std::clamp<unsigned int>(static_cast<unsigned int>(std::stoi(wide_to_utf8(args[++i]))), 1u, 16u);
@@ -317,6 +386,9 @@ int main() {
         cfg.roots.push_back(RootConfig{root_id_arg.empty() ? "local-root" : root_id_arg, root_arg, ""});
     }
 
+    if (!origin_id_arg.empty()) cfg.origin_id = origin_id_arg;
+    if (cfg.origin_id.empty()) cfg.origin_id = atlas::common::get_windows_machine_guid();
+
     std::string cache_path = cfg.cache_path.empty() ? (out_path + ".cache.jsonl") : cfg.cache_path;
     HashCache cache(cache_path);
     cache.load();
@@ -324,8 +396,12 @@ int main() {
     std::vector<RootCheckReport> checked;
     for (const auto& rc : cfg.roots) checked.push_back(probe_root(rc));
 
+    const std::string snapshot_uuid = atlas::common::generate_uuid_v4_common();
+    const std::string captured_utc = now_iso_utc();
+
     SnapshotWriter writer;
-    if (!writer.open(out_path) || !writer.write_header(cfg.node_id, checked)) {
+    if (!writer.open(out_path) ||
+        !writer.write_header(cfg.node_id, checked, cfg.origin_id, snapshot_uuid, captured_utc)) {
         std::cerr << "Error: failed opening snapshot or writing header.\n";
         return 1;
     }
@@ -334,17 +410,21 @@ int main() {
     QueryPerformanceFrequency(&qpc_freq);
     QueryPerformanceCounter(&t_start);
 
-    const std::string captured_utc = now_iso_utc();
     std::vector<PendingFile> to_hash;
-    std::uint64_t files_seen = 0, cache_hits = 0, empty_files = 0, skipped_errors = 0, bytes_scanned = 0;
+    std::uint64_t files_seen = 0, cache_hits = 0, empty_files = 0, cloud_stubs = 0;
+    std::uint64_t skipped_errors = 0, skipped_mid_write = 0, bytes_scanned = 0;
 
     for (std::size_t ri = 0; ri < cfg.roots.size(); ++ri) {
         const auto& rc = cfg.roots[ri];
         const auto& rep = checked[ri];
         if (!rep.reachable) continue;
-        if (!rc.volume_id.empty() && !rep.volume_id.empty() && rc.volume_id != rep.volume_id) continue;
+        if (!rc.volume_fingerprint.empty() && !rep.volume_fingerprint.empty() &&
+            rc.volume_fingerprint != rep.volume_fingerprint) continue;
+        if (!rc.volume_id.empty() && !rep.volume_id.empty() &&
+            rc.volume_id != rep.volume_id && rc.volume_id != rep.volume_fingerprint) continue;
 
         std::wstring root_ext = to_extended_path(utf8_to_wide(rc.path));
+        std::wstring mount_ext = to_extended_path(utf8_to_wide(rep.mount_point.empty() ? rc.path : rep.mount_point));
         std::vector<std::wstring> dir_stack{root_ext};
 
         while (!dir_stack.empty()) {
@@ -360,19 +440,24 @@ int main() {
                 continue;
             }
 
-            const std::string parent_dir = make_parent_dir_posix(root_ext, current_dir);
+            // Emit volume-relative parent_dir
+            const std::string parent_dir = make_parent_dir_posix(mount_ext, current_dir);
+            const std::string current_dir_utf8 = wide_to_utf8(strip_extended_prefix(current_dir));
+
             do {
                 const std::wstring wname = fd.cFileName;
                 if (wname == L"." || wname == L"..") continue;
-                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
 
                 const std::string name_utf8 = wide_to_utf8(wname);
                 std::wstring full_path = join_path(current_dir, wname);
                 if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                    if (cfg.exclusions.is_excluded_dir(name_utf8)) continue;
+                    // Always skip directory reparse points / junctions / symlinks
+                    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
+                    if (cfg.exclusions.is_excluded_dir(name_utf8, current_dir_utf8)) continue;
                     dir_stack.push_back(std::move(full_path));
                     continue;
                 }
+
                 if (cfg.exclusions.is_excluded_file(name_utf8)) continue;
 
                 const std::uint64_t byte_size =
@@ -382,6 +467,27 @@ int main() {
                 const std::string rel_path = parent_dir.empty() ? name_utf8 : (parent_dir + "/" + name_utf8);
                 const std::string cache_key = rc.root_id + "|" + rel_path;
                 const std::string mtime_utc = filetime_to_iso_utc(fd.ftLastWriteTime);
+
+                // Cloud placeholder stubs (OneDrive/iCloud/Dropbox): record as CLOUD_STUB without opening/recalling
+                if ((fd.dwFileAttributes & atlas::common::kCloudStubAttributes) != 0) {
+                    SnapshotEntry e;
+                    e.root_id = rc.root_id;
+                    e.parent_dir = parent_dir;
+                    e.filename = name_utf8;
+                    e.ext = atlas::common::extract_ext_lower(name_utf8);
+                    e.kind = "CLOUD_STUB";
+                    e.tier = atlas::common::classify_tier(e.ext);
+                    e.byte_size = byte_size;
+                    e.mtime_utc = mtime_utc;
+                    e.captured_utc = captured_utc;
+                    writer.write_entry(e);
+                    ++files_seen;
+                    ++cloud_stubs;
+                    continue;
+                }
+
+                // Skip non-cloud file symlinks / reparse points
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
 
                 if (byte_size == 0) {
                     SnapshotEntry e;
@@ -432,7 +538,7 @@ int main() {
 
     // Multi-threaded NVMe hashing phase for cache misses
     std::atomic<std::size_t> next_idx{0};
-    std::atomic<std::uint64_t> files_hashed{0}, bytes_hashed{0}, hash_errors{0};
+    std::atomic<std::uint64_t> files_hashed{0}, bytes_hashed{0}, hash_errors{0}, mid_write_skips{0};
     std::mutex io_mtx;
 
     auto worker_fn = [&]() {
@@ -442,8 +548,10 @@ int main() {
             if (idx >= to_hash.size()) break;
             const auto& pf = to_hash[idx];
             atlas::hash::HashResult hr;
-            if (!hash_file_single_pass(pf.full_path, read_buf, hr)) {
-                hash_errors.fetch_add(1);
+            bool mid_write = false;
+            if (!hash_file_single_pass(pf.full_path, pf.byte_size, pf.mtime_ns, read_buf, hr, mid_write)) {
+                if (mid_write) mid_write_skips.fetch_add(1);
+                else hash_errors.fetch_add(1);
                 continue;
             }
             SnapshotEntry e;
@@ -487,6 +595,7 @@ int main() {
     files_seen += files_hashed.load();
     bytes_scanned += bytes_hashed.load();
     skipped_errors += hash_errors.load();
+    skipped_mid_write += mid_write_skips.load();
 
     LARGE_INTEGER t_end{};
     QueryPerformanceCounter(&t_end);
@@ -499,6 +608,8 @@ int main() {
               << ",\"files_hashed\":" << files_hashed.load()
               << ",\"cache_hits\":" << cache_hits
               << ",\"empty_files\":" << empty_files
+              << ",\"cloud_stubs\":" << cloud_stubs
+              << ",\"skipped_mid_write\":" << skipped_mid_write
               << ",\"skipped_errors\":" << skipped_errors
               << ",\"bytes_scanned\":" << bytes_scanned
               << ",\"bytes_hashed\":" << bytes_hashed.load()

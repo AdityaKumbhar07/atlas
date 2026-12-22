@@ -17,6 +17,9 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -47,41 +50,48 @@ std::string time_to_iso_utc(std::time_t t) {
 }
 
 std::string generate_uuid_v4() {
-    std::array<std::uint8_t, 16> bytes{};
-    bool ok = false;
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) {
-        std::size_t got = 0;
-        while (got < bytes.size()) {
-            ssize_t n = read(fd, bytes.data() + got, bytes.size() - got);
-            if (n <= 0) break;
-            got += static_cast<std::size_t>(n);
-        }
-        close(fd);
-        ok = (got == bytes.size());
-    }
-    if (!ok) {
-        std::uint64_t seed = static_cast<std::uint64_t>(std::time(nullptr));
-        seed ^= static_cast<std::uint64_t>(getpid()) << 32;
-        for (std::size_t i = 0; i < bytes.size(); ++i) {
-            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
-            bytes[i] = static_cast<std::uint8_t>(seed >> 56);
-        }
-    }
-    bytes[6] = static_cast<std::uint8_t>((bytes[6] & 0x0F) | 0x40);
-    bytes[8] = static_cast<std::uint8_t>((bytes[8] & 0x3F) | 0x80);
-    char buf[40];
-    std::snprintf(
-        buf, sizeof(buf),
-        "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]);
-    return std::string(buf);
+    return atlas::common::generate_uuid_v4_common();
+}
+
+std::string get_android_origin_id() {
+#ifdef __ANDROID__
+    char prop[PROP_VALUE_MAX]{};
+    int len = __system_property_get("ro.serialno", prop);
+    if (len > 0) return std::string(prop, static_cast<std::size_t>(len));
+#endif
+    return "";
 }
 
 std::string trim_trailing_slash(std::string p) {
     while (p.size() > 1 && p.back() == '/') p.pop_back();
     return p;
+}
+
+std::string parent_dir_posix(const std::string& p) {
+    std::string s = trim_trailing_slash(p);
+    if (s == "/" || s.empty()) return "/";
+    std::size_t pos = s.find_last_of('/');
+    if (pos == std::string::npos || pos == 0) return "/";
+    return s.substr(0, pos);
+}
+
+std::pair<std::string, std::string> find_volume_anchor(const std::string& root) {
+    std::string default_mount = root;
+    if (root == "/storage/emulated/0" || root.rfind("/storage/emulated/0/", 0) == 0) {
+        default_mount = "/storage/emulated/0";
+    } else if (root == "/sdcard" || root.rfind("/sdcard/", 0) == 0) {
+        default_mount = "/sdcard";
+    }
+    std::string cur = trim_trailing_slash(root);
+    for (int depth = 0; depth < 64 && !cur.empty(); ++depth) {
+        std::string uuid = atlas::common::read_atlas_volume_uuid(cur);
+        if (!uuid.empty()) return {cur, uuid};
+        if (cur == default_mount || cur == "/") break;
+        std::string up = parent_dir_posix(cur);
+        if (up == cur) break;
+        cur = std::move(up);
+    }
+    return {default_mount, ""};
 }
 
 std::string join_path(const std::string& base, const std::string& name) {
@@ -97,14 +107,42 @@ std::string make_parent_dir(const std::string& root, const std::string& dir) {
     return rel;
 }
 
+std::int64_t stat_mtime_ns(const struct stat& st) {
+#if defined(__APPLE__)
+    return static_cast<std::int64_t>(st.st_mtimespec.tv_sec) * 1000000000LL +
+           static_cast<std::int64_t>(st.st_mtimespec.tv_nsec);
+#else
+    return static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
+           static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+#endif
+}
+
 bool hash_file_single_pass(
     const std::string& path,
+    std::uint64_t expected_size,
+    std::int64_t expected_mtime_ns,
     std::vector<std::uint8_t>& read_buf,
     atlas::hash::HashResult& out,
-    int& out_errno) {
+    int& out_errno,
+    bool& out_mid_write) {
     out_errno = 0;
+    out_mid_write = false;
     int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) { out_errno = errno; return false; }
+
+    struct stat before_st{};
+    if (fstat(fd, &before_st) != 0) {
+        out_errno = errno;
+        close(fd);
+        return false;
+    }
+    const std::uint64_t before_size = static_cast<std::uint64_t>(before_st.st_size);
+    const std::int64_t before_mtime_ns = stat_mtime_ns(before_st);
+    if (before_size != expected_size || before_mtime_ns != expected_mtime_ns) {
+        out_mid_write = true;
+        close(fd);
+        return false;
+    }
 
     atlas::hash::SinglePassHasher hasher;
     while (true) {
@@ -118,31 +156,35 @@ bool hash_file_single_pass(
         if (n == 0) break;
         hasher.update(read_buf.data(), static_cast<std::size_t>(n));
     }
+
+    struct stat after_st{};
+    if (fstat(fd, &after_st) != 0) {
+        out_errno = errno;
+        close(fd);
+        return false;
+    }
     close(fd);
     out = hasher.finalize();
-    return true;
-}
 
-std::int64_t stat_mtime_ns(const struct stat& st) {
-#if defined(__APPLE__)
-    return static_cast<std::int64_t>(st.st_mtimespec.tv_sec) * 1000000000LL +
-           static_cast<std::int64_t>(st.st_mtimespec.tv_nsec);
-#else
-    return static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
-           static_cast<std::int64_t>(st.st_mtim.tv_nsec);
-#endif
+    const std::uint64_t after_size = static_cast<std::uint64_t>(after_st.st_size);
+    const std::int64_t after_mtime_ns = stat_mtime_ns(after_st);
+    if (after_size != before_size || after_mtime_ns != before_mtime_ns || out.byte_size != before_size) {
+        out_mid_write = true;
+        return false;
+    }
+    return true;
 }
 
 void print_usage() {
     std::cout << "Usage: atlas_android --root <dir> --out <snapshot.jsonl.gz> "
-              << "[--node-id <uuid>] [--root-id <uuid>] [--cache <path>]\n"
+              << "[--node-id <uuid>] [--root-id <uuid>] [--origin-id <id>] [--cache <path>]\n"
               << "Read-only single-pass SHA-256 + MD5 + CRC32 scanner for Android ARM64.\n";
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string root_arg, out_arg, node_id_arg, root_id_arg, cache_arg;
+    std::string root_arg, out_arg, node_id_arg, root_id_arg, origin_id_arg, cache_arg;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -151,6 +193,7 @@ int main(int argc, char** argv) {
         else if (a == "--out" && i + 1 < argc) out_arg = argv[++i];
         else if (a == "--node-id" && i + 1 < argc) node_id_arg = argv[++i];
         else if (a == "--root-id" && i + 1 < argc) root_id_arg = argv[++i];
+        else if (a == "--origin-id" && i + 1 < argc) origin_id_arg = argv[++i];
         else if (a == "--cache" && i + 1 < argc) cache_arg = argv[++i];
         else {
             std::cerr << "Error: unknown argument: " << a << "\n";
@@ -168,6 +211,8 @@ int main(int argc, char** argv) {
     const std::string root = trim_trailing_slash(root_arg);
     const std::string node_id = node_id_arg.empty() ? generate_uuid_v4() : node_id_arg;
     const std::string root_id = root_id_arg.empty() ? generate_uuid_v4() : root_id_arg;
+    const std::string origin_id = origin_id_arg.empty() ? get_android_origin_id() : origin_id_arg;
+    const std::string snapshot_uuid = generate_uuid_v4();
     const std::string captured_utc = time_to_iso_utc(std::time(nullptr));
 
     struct stat root_st{};
@@ -186,15 +231,24 @@ int main(int argc, char** argv) {
     std::ostringstream vol_id;
     vol_id << "fs:" << static_cast<unsigned long long>(root_st.st_dev);
 
+    auto [mount_point, vol_uuid] = find_volume_anchor(root);
+    const bool is_shared_storage =
+        (mount_point == "/sdcard" || mount_point.rfind("/storage/emulated/", 0) == 0);
+
     RootCheckReport rep;
     rep.root_id = root_id;
     rep.path = root;
     rep.volume_id = vol_id.str();
+    rep.volume_fingerprint = atlas::common::make_volume_fingerprint(vol_uuid, rep.volume_id);
+    rep.mount_point = mount_point;
+    rep.scope_rel_dir = make_parent_dir(mount_point, root);
+    rep.case_sensitive = !is_shared_storage;
     rep.reachable = true;
     rep.free_bytes = free_bytes;
 
     SnapshotWriter writer;
-    if (!writer.open(out_arg) || !writer.write_header(node_id, {rep})) {
+    if (!writer.open(out_arg) ||
+        !writer.write_header(node_id, {rep}, origin_id, snapshot_uuid, captured_utc)) {
         std::cerr << "Error: failed opening output snapshot: " << out_arg << "\n";
         return 1;
     }
@@ -206,7 +260,8 @@ int main(int argc, char** argv) {
     std::vector<std::uint8_t> read_buf(atlas::common::kReadBufferSize);
     std::vector<std::string> dir_stack{root};
 
-    std::uint64_t files_scanned = 0, cache_hits = 0, trashed_files = 0, skipped_errors = 0, total_bytes = 0;
+    std::uint64_t files_scanned = 0, cache_hits = 0, trashed_files = 0;
+    std::uint64_t skipped_errors = 0, skipped_mid_write = 0, total_bytes = 0;
 
     while (!dir_stack.empty()) {
         std::string current_dir = std::move(dir_stack.back());
@@ -215,7 +270,7 @@ int main(int argc, char** argv) {
         DIR* dir = opendir(current_dir.c_str());
         if (dir == nullptr) { ++skipped_errors; continue; }
 
-        const std::string parent_dir = make_parent_dir(root, current_dir);
+        const std::string parent_dir = make_parent_dir(mount_point, current_dir);
         struct dirent* de = nullptr;
         while ((de = readdir(dir)) != nullptr) {
             const std::string name = de->d_name;
@@ -227,7 +282,7 @@ int main(int argc, char** argv) {
             if (S_ISLNK(st.st_mode)) continue;
 
             if (S_ISDIR(st.st_mode)) {
-                if (exclusions.is_excluded_dir(name)) continue;
+                if (exclusions.is_excluded_dir(name, current_dir)) continue;
                 dir_stack.push_back(full_path);
                 continue;
             }
@@ -249,8 +304,10 @@ int main(int argc, char** argv) {
                 hit = true;
             } else {
                 int file_err = 0;
-                if (!hash_file_single_pass(full_path, read_buf, hr, file_err)) {
-                    ++skipped_errors;
+                bool mid_write = false;
+                if (!hash_file_single_pass(full_path, byte_size, mtime_ns, read_buf, hr, file_err, mid_write)) {
+                    if (mid_write) ++skipped_mid_write;
+                    else ++skipped_errors;
                     continue;
                 }
                 if (!cache_arg.empty()) cache.put(cache_key, byte_size, mtime_ns, hr);
